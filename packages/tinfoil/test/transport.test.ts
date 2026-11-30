@@ -356,7 +356,7 @@ describe("KeyedTransport", () => {
     t.close();
     expect(closed).toEqual(["k1"]);
     expect(lastFacts(t)?.tlsPublicKeyFP).toBe("k1");
-    for (const call of [t.fetch(`https://${HOST}/v1/models`), t.ensureVerified(), t.reverify(), t.verifyOnce(), t.state()]) {
+    for (const call of [t.fetch(`https://${HOST}/v1/models`), t.ensureVerified(), t.reverify(), t.verifyDocument(new Uint8Array([1]), new Uint8Array(32)), t.state()]) {
       await expect(call).rejects.toBeInstanceOf(ConfigurationError);
       await expect(call).rejects.toThrow(/client is closed/);
     }
@@ -470,11 +470,11 @@ describe("KeyedTransport", () => {
       expect(released).toEqual(["retired k1", "closed k2", "closed k1"]);
     });
 
-    it("discards it after a one-shot verification's attestation failure as well", async () => {
+    it("discards it after the attestation failure of a given document's verification as well", async () => {
       const { t, fail, sent } = await failing();
       await t.ensureVerified();
       fail.next = "attestation";
-      await expect(t.verifyOnce()).rejects.toThrow(AttestationError);
+      await expect(t.verifyDocument(new Uint8Array([1]), new Uint8Array(32))).rejects.toThrow(AttestationError);
       fail.next = undefined;
       expect(await (await t.fetch(`https://${HOST}/v1/chat`)).text()).toBe("k2");
       expect(sent).toEqual(["k2"]);

@@ -77,6 +77,16 @@ export class VerifiedEnclave<T = void> {
     return this.#verified(signal, true, (e, retried) => e.verify(undefined, retried));
   }
 
+  /**
+   * Verifies `document`, the enclave's attestation document for `nonce`,
+   * which the caller obtained, and publishes the outcome as {@link reverify}
+   * does. It makes one attempt, since a retry would need a new document that
+   * answers a new nonce.
+   */
+  verifyDocument(document: Uint8Array, nonce: Uint8Array, signal?: AbortSignal): Promise<State<T>> {
+    return this.#verified(signal, true, (e) => e.verifyDocument(document, nonce));
+  }
+
   /** Verifies like {@link reverify} but without the retry, so a caller trying several enclaves moves on quickly. */
   verifyOnce(signal?: AbortSignal): Promise<State<T>> {
     return this.#verified(signal, true, (e) => e.verifyOnce());
@@ -150,9 +160,9 @@ export class VerifiedEnclave<T = void> {
       if (current !== undefined && this.#valid(current) && !force) return current;
       // A caller's cancellation does not abort a refresh other callers need,
       // so the refresh runs without the signal; the caller stops waiting.
-      // That holds for a one-shot probe too: its fetch is bounded by its
-      // own timeout, and a probe that joined a refresh can't abort it from
-      // under the callers that share it.
+      // That holds for a router candidate's verification too: a candidate
+      // that joined a refresh can't abort it from under the callers that
+      // share it.
       const refresh = (this.#refreshing ??= this.#shared(verify));
       await raceWithSignal(refresh, signal);
       // A request can reject the new state before this caller wakes, so the

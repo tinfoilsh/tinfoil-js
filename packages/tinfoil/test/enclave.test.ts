@@ -180,19 +180,20 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
     const rejected = await serve("golden/i5-not-endorsed.json");
     const { fetch } = serving([() => new Response(rejected.document)]);
     const enclave = await Enclave.create(config({ fetch, verifier: rejected.verifier, nonce: () => rejected.nonce, clock: () => rejected.at }));
-    await expect(enclave.verifyOnce()).rejects.toBeInstanceOf(AttestationError);
+    await expect(enclave.verify()).rejects.toBeInstanceOf(AttestationError);
+    await expect(enclave.verifyDocument(rejected.document, rejected.nonce)).rejects.toBeInstanceOf(AttestationError);
   });
 
   it("requires the TLS key and a well-formed HPKE key a transport binds traffic to", async () => {
     const noTls = await serve("golden/e-missing-tls-key.json");
     const missing = await Enclave.create(config({ fetch: serving([() => new Response(noTls.document)]).fetch, verifier: noTls.verifier, nonce: () => noTls.nonce, clock: () => noTls.at }));
-    const missingErr = await missing.verifyOnce().catch((e: unknown) => e);
+    const missingErr = await missing.verifyDocument(noTls.document, noTls.nonce).catch((e: unknown) => e);
     expect(missingErr).toBeInstanceOf(AttestationError);
     expect((missingErr as Error).message).toBe('attestation error: document endorses no "tls" key');
 
     const badHpke = await serve("golden/e-hpke-wrong-format.json");
     const malformed = await Enclave.create(config({ fetch: serving([() => new Response(badHpke.document)]).fetch, verifier: badHpke.verifier, nonce: () => badHpke.nonce, clock: () => badHpke.at }));
-    const malformedErr = await malformed.verifyOnce().catch((e: unknown) => e);
+    const malformedErr = await malformed.verifyDocument(badHpke.document, badHpke.nonce).catch((e: unknown) => e);
     expect(malformedErr).toBeInstanceOf(AttestationError);
     expect((malformedErr as Error).message).toMatch(/^attestation error: crypto_material item "hpke" has format ".*", want "https:\/\/tinfoil.sh\/key\/x25519-hpke\/v1"$/);
   });
@@ -201,12 +202,12 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
     const later = new Date(golden.at.getTime() + 60_000);
     const tlsOnly = stubVerifier([{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }], later);
     const { fetch } = serving([() => new Response(golden.document)]);
-    const v = (await (await Enclave.create(config({ fetch, verifier: tlsOnly }))).verifyOnce()).verifiedFacts;
+    const v = (await (await Enclave.create(config({ fetch, verifier: tlsOnly }))).verify()).verifiedFacts;
     expect(v.tlsPublicKeyFP).toBe("ab".repeat(32));
     expect(v.hpkePublicKey).toBeUndefined();
 
     const oddTls = stubVerifier([{ id: "tls", format: "https://example.com/other", data: "x" }], later);
-    const err = await (await Enclave.create(config({ fetch, verifier: oddTls }))).verifyOnce().catch((e: unknown) => e);
+    const err = await (await Enclave.create(config({ fetch, verifier: oddTls }))).verifyDocument(golden.document, golden.nonce).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AttestationError);
     expect((err as Error).message).toMatch(/crypto_material item "tls" has format "https:\/\/example.com\/other"/);
   });
@@ -214,7 +215,7 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
   it("rejects a verification whose freshness window is already closed", async () => {
     const expired = stubVerifier([{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }], golden.at);
     const { fetch } = serving([() => new Response(golden.document)]);
-    await expect((await Enclave.create(config({ fetch, verifier: expired }))).verifyOnce()).rejects.toThrow(/freshness witnesses have expired/);
+    await expect((await Enclave.create(config({ fetch, verifier: expired }))).verifyDocument(golden.document, golden.nonce)).rejects.toThrow(/freshness witnesses have expired/);
   });
 
   it("retries once after a network failure and reports the terminal failure with the first", async () => {
@@ -235,14 +236,21 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
   it("rejects the repository's document when only a registry project of that name is pinned", async () => {
     const { fetch } = serving([() => new Response(golden.document)]);
     const enclave = await Enclave.create(config({ fetch, pin: { project: (golden.fixture.input.repo as string).toLowerCase() } }));
-    await expect(enclave.verifyOnce()).rejects.toThrow(/only a registry project is pinned/);
-    await expect(enclave.verifyOnce()).rejects.toBeInstanceOf(AttestationError);
+    await expect(enclave.verifyDocument(golden.document, golden.nonce)).rejects.toThrow(/only a registry project is pinned/);
+    await expect(enclave.verifyDocument(golden.document, golden.nonce)).rejects.toBeInstanceOf(AttestationError);
   });
 
-  it("does not retry without the retry, and does not retry a bad repository pin at all", async () => {
+  it("verifies a given document once, without fetching or retrying, and does not retry a bad repository pin at all", async () => {
+    noSleep.slept.length = 0;
     const down = serving([() => new Response("", { status: 503 })]);
-    await expect((await Enclave.create(config({ fetch: down.fetch }))).verifyOnce()).rejects.toBeInstanceOf(NetworkError);
-    expect(down.urls).toHaveLength(1);
+    const given = await Enclave.create(config({ fetch: down.fetch }));
+    const v = (await given.verifyDocument(golden.document, golden.nonce)).verifiedFacts;
+    expect(v.tlsPublicKeyFP).toBe(golden.expected.tls);
+    // A document for another nonce is rejected once; a retry would need a new document.
+    await expect(given.verifyDocument(golden.document, new Uint8Array(32).fill(7))).rejects.toBeInstanceOf(AttestationError);
+    await expect(given.verifyDocument(golden.document, new Uint8Array(31))).rejects.toBeInstanceOf(ConfigurationError);
+    expect(down.urls).toHaveLength(0);
+    expect(noSleep.slept).toEqual([]);
 
     const { fetch, urls } = serving([() => new Response(golden.document)]);
     await expect(Enclave.create(config({ fetch, pin: { repo: "not a repository" } }))).rejects.toBeInstanceOf(ConfigurationError);
@@ -373,18 +381,19 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
       expect(urls).toHaveLength(1);
     });
 
-    it("lets a one-shot probe give up without aborting the verification a concurrent caller joined", async () => {
-      const { fetch, urls, release } = gated(golden.document);
+    it("lets a candidate's verification of a given document give up without aborting the verification a concurrent caller joined", async () => {
+      const { fetch, urls } = gated(golden.document);
       const cache = new VerifiedEnclave(await Enclave.create(config({ fetch })), noBinding, () => golden.at);
       const budget = new AbortController();
-      const probe = cache.verifyOnce(budget.signal);
+      const candidate = cache.verifyDocument(golden.document, golden.nonce, budget.signal);
       const request = cache.ensureVerified();
       budget.abort(new Error("budget spent"));
-      await expect(probe).rejects.toThrow(/budget spent/);
-      release();
+      await expect(candidate).rejects.toThrow(/budget spent/);
       expect((await request).report.verifiedFacts.tlsPublicKeyFP).toBe(golden.expected.tls);
       expect(cache.lastVerificationAttempt()?.report).toBeDefined();
-      expect(urls).toHaveLength(1);
+      expect(cache.currentVerification()?.verifiedFacts?.tlsPublicKeyFP).toBe(golden.expected.tls);
+      // The document came with the call, so nothing was fetched.
+      expect(urls).toHaveLength(0);
     });
   });
 });

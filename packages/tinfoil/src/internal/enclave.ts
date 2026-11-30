@@ -25,7 +25,7 @@ import {
 } from "@tinfoilsh/verifier";
 import { AttestationError, ConfigurationError, messageOf, NetworkError, stripCategory, TinfoilError, withMessage } from "../errors.js";
 import type { AttestationFetcher, Fetch, OnVerificationAttempt, VerificationAttempt, VerificationCheck } from "../options.js";
-import { fetchDocument, fetchDocumentWith, fetchRelayedDocument } from "./fetch.js";
+import { checkTarget, fetchDocument, fetchDocumentWith, fetchRelayedDocument } from "./fetch.js";
 
 export const VERIFICATION_RETRIES = 1;
 export const VERIFICATION_RETRY_DELAY_MS = 1_000;
@@ -127,12 +127,24 @@ export class Enclave {
    * attempt is the result.
    */
   verify(signal?: AbortSignal, retried?: (err: TinfoilError) => void): Promise<VerifiedReport> {
-    return this.#verify(VERIFICATION_RETRIES, signal, retried);
+    return this.#verify(VERIFICATION_RETRIES, signal, retried, () => this.#fetchVerification(signal));
+  }
+
+  /**
+   * Verifies `document`, the enclave's attestation document for `nonce`,
+   * which the caller obtained, such as a router that discovery fetched
+   * together with its document. It runs the steps that {@link verify} runs
+   * on a document that it fetched itself, and its report is the same, but it
+   * makes one attempt, since a retry would need a new document that answers
+   * a new nonce.
+   */
+  verifyDocument(document: Uint8Array, nonce: Uint8Array): Promise<VerifiedReport> {
+    return this.#verify(0, undefined, undefined, () => this.#verifyDocument(document, nonce));
   }
 
   /** Verifies like {@link verify} but doesn't retry, so a caller trying several enclaves moves on quickly. */
   verifyOnce(signal?: AbortSignal): Promise<VerifiedReport> {
-    return this.#verify(0, signal, undefined);
+    return this.#verify(0, signal, undefined, () => this.#fetchVerification(signal));
   }
 
   /**
@@ -153,13 +165,17 @@ export class Enclave {
     }
   }
 
-  async #verify(retries: number, signal: AbortSignal | undefined, retried: ((err: TinfoilError) => void) | undefined): Promise<VerifiedReport> {
+  /**
+   * Runs `obtain`, which fetches or is given a document and verifies it,
+   * checks its result, and retries a failure up to `retries` times.
+   */
+  async #verify(retries: number, signal: AbortSignal | undefined, retried: ((err: TinfoilError) => void) | undefined, obtain: () => Promise<VerifiedReport>): Promise<VerifiedReport> {
     let firstErr: TinfoilError | undefined;
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       let err: TinfoilError | undefined;
       try {
-        const verified = await this.#fetchVerification(signal);
+        const verified = await obtain();
         this.#checkFreshness(verified.verifiedFacts);
         await this.#checkVerification(verified.verifiedFacts);
         // The verification check can outlast the freshness window; a retry fetches fresh evidence.
@@ -190,6 +206,12 @@ export class Enclave {
         : this.#relayURL !== undefined
           ? await fetchRelayedDocument(this.#relayURL, this.#host, nonce, this.#fetch, signal)
           : await fetchDocument(this.#host, nonce, this.#fetch, signal);
+    return this.#verifyDocument(doc, nonce);
+  }
+
+  /** Verifies `doc` as the enclave's document for `nonce`, and requires the keys that a transport binds traffic to. */
+  async #verifyDocument(doc: Uint8Array, nonce: Uint8Array): Promise<VerifiedReport> {
+    checkTarget(this.#host, nonce);
     let report: VerificationReport;
     try {
       report = await this.#verifier.verifyV3At(doc, nonce, this.#pin, this.#clock());
