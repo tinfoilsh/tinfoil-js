@@ -96,6 +96,21 @@ function verificationErrorIn(err: unknown): VerificationError | undefined {
   return undefined;
 }
 
+/**
+ * A router endpoint that proposes the first of `routers` that the request
+ * doesn't exclude, with its document, recording each host that it proposes
+ * in `seen`, as a document fetch records its host.
+ */
+function routerEndpoint(routers: string[], seen: string[]): Fetch {
+  return async (input) => {
+    const excluded = new URL(String(input)).searchParams.get("exclude")?.split(",") ?? [];
+    const host = routers.find((h) => !excluded.includes(h));
+    if (host === undefined) return new Response("no router left", { status: 503 });
+    seen.push(host);
+    return new Response(new Uint8Array([1]), { headers: { "Tinfoil-Router-Host": host } });
+  };
+}
+
 describe("verification reports from the clients", () => {
   it("reports an initial verification that succeeds, once, with the enclave's host and the same report", async () => {
     const r = recorder();
@@ -240,7 +255,7 @@ describe("verification reports from the clients", () => {
     };
     const client = await createRouterHTTPClient(
       { transport: { kind: "tls" }, onVerificationAttempt: r.onVerificationAttempt },
-      { verifier, documentFetch, routersFetch: async () => new Response(JSON.stringify(["bad.example", "good.example"])), shuffle: (items) => [...items], sleep: async () => {}, tls: { ca: TEST_CERT }, resolveSecret: () => "secret" },
+      { verifier, documentFetch, routerFetch: routerEndpoint(["bad.example", "good.example"], seen), sleep: async () => {}, tls: { ca: TEST_CERT }, resolveSecret: () => "secret" },
     );
     expect(client.enclave).toBe("good.example");
     expect(r.calls.map((c) => [c.host, c.report !== undefined])).toEqual([
@@ -566,7 +581,7 @@ describe("the current verification", () => {
     };
     const client = await createRouterHTTPClient(
       { transport: { kind: "tls" } },
-      { verifier, documentFetch, routersFetch: async () => new Response(JSON.stringify(["bad.example", "good.example"])), shuffle: (items) => [...items], sleep: async () => {}, tls: { ca: TEST_CERT }, resolveSecret: () => "secret" },
+      { verifier, documentFetch, routerFetch: routerEndpoint(["bad.example", "good.example"], seen), sleep: async () => {}, tls: { ca: TEST_CERT }, resolveSecret: () => "secret" },
     );
     expect(client.currentVerification()?.toJSON()).toEqual(client.lastVerificationAttempt()?.report?.toJSON());
     await client.close();
@@ -608,7 +623,7 @@ describe("the report's host", () => {
     };
     const client = await createRouterHTTPClient(
       { transport: { kind: "tls" }, onVerificationAttempt: r.onVerificationAttempt },
-      { verifier, documentFetch, routersFetch: async () => new Response(JSON.stringify(["bad.example", "good.example"])), shuffle: (items) => [...items], sleep: async () => {}, tls: { ca: TEST_CERT }, resolveSecret: () => "secret" },
+      { verifier, documentFetch, routerFetch: routerEndpoint(["bad.example", "good.example"], seen), sleep: async () => {}, tls: { ca: TEST_CERT }, resolveSecret: () => "secret" },
     );
     expect(hostIn(verificationErrorIn(r.calls[0]!.error)?.report)).toBe("bad.example");
     expect(hostIn(r.calls[1]!.report)).toBe("good.example");

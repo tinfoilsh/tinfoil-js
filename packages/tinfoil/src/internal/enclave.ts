@@ -142,11 +142,6 @@ export class Enclave {
     return this.#verify(0, undefined, undefined, () => this.#verifyDocument(document, nonce));
   }
 
-  /** Verifies like {@link verify} but doesn't retry, so a caller trying several enclaves moves on quickly. */
-  verifyOnce(signal?: AbortSignal): Promise<VerifiedReport> {
-    return this.#verify(0, signal, undefined, () => this.#fetchVerification(signal));
-  }
-
   /**
    * Reports the outcome of an attempt to verify the enclave to the
    * `onVerificationAttempt` callback, if there is one. The caller passes a

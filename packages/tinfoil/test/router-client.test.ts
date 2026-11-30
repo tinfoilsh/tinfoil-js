@@ -1,5 +1,5 @@
 /**
- * The router clients on local servers with a mocked router list: option
+ * The router clients on local servers with a mocked router endpoint: option
  * checks before any network I/O, both transport modes end to end with the
  * cache secret spliced into the request body, the failure categories when
  * the route can't be verified, and the recommended client's wiring.
@@ -36,7 +36,8 @@ function verifier(keys: { tls?: string; hpke?: string }, expiresAt: () => Date =
     checkPinVerifiability: ({ repo = "" }: { repo?: string }) => {
       if (repo === "") throw new UsageError("repo required");
     },
-    verifyV3At: async () => {
+    verifyV3At: async (doc: Uint8Array) => {
+      if (doc.length === 1 && doc[0] === 0) throw new Error("unverifiable document");
       const material = [
         ...(keys.tls === undefined ? [] : [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: keys.tls }]),
         ...(keys.hpke === undefined ? [] : [{ id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: keys.hpke }]),
@@ -52,17 +53,28 @@ function verifier(keys: { tls?: string; hpke?: string }, expiresAt: () => Date =
   } as unknown as Verifier;
 }
 
-function seams(routers: string[], extra: Partial<RouterClientSeams> = {}): RouterClientSeams & { documentHosts: string[]; listCalls: number } {
-  const state = { documentHosts: [] as string[], listCalls: 0 };
-  const routersFetch: Fetch = async () => {
-    state.listCalls++;
-    return new Response(JSON.stringify(routers));
+/**
+ * The client's seams, with Tinfoil's router endpoint mocked: it proposes the
+ * first of `routers` that the request doesn't exclude, with a document that
+ * {@link verifier} rejects for the hosts in `unverifiable`, and answers 503
+ * when none is left. `documentHosts` records the host of each document
+ * obtained, whether it came with a candidate or was fetched directly.
+ */
+function seams(routers: string[], extra: Partial<RouterClientSeams> = {}, unverifiable: string[] = []): RouterClientSeams & { documentHosts: string[]; routerCalls: number } {
+  const state = { documentHosts: [] as string[], routerCalls: 0 };
+  const routerFetch: Fetch = async (input) => {
+    state.routerCalls++;
+    const excluded = new URL(String(input)).searchParams.get("exclude")?.split(",") ?? [];
+    const host = routers.find((h) => !excluded.includes(h));
+    if (host === undefined) return new Response("no router left", { status: 503 });
+    state.documentHosts.push(host);
+    return new Response(new Uint8Array([unverifiable.includes(host) ? 0 : 1]), { headers: { "Tinfoil-Router-Host": host } });
   };
   const documentFetch: Fetch = async (input) => {
     state.documentHosts.push(new URL(String(input)).host);
     return new Response(new Uint8Array([1]));
   };
-  return Object.assign(state, { routersFetch, documentFetch, sleep: async () => {}, shuffle: <T>(items: readonly T[]) => [...items], tls: { ca: TEST_CERT }, resolveSecret: (s: string | undefined) => s || "resolved-secret", ...extra });
+  return Object.assign(state, { routerFetch, documentFetch, sleep: async () => {}, tls: { ca: TEST_CERT }, resolveSecret: (s: string | undefined) => s || "resolved-secret", ...extra });
 }
 
 function completion(content: string): unknown {
@@ -101,7 +113,7 @@ describe("RouterHTTPClient.create", () => {
     for (const options of cases) {
       await expect(createRouterHTTPClient(options, s), JSON.stringify(options.transport)).rejects.toBeInstanceOf(ConfigurationError);
     }
-    expect(s.listCalls).toBe(0);
+    expect(s.routerCalls).toBe(0);
     expect(s.documentHosts).toEqual([]);
     expect(network.seen).toHaveLength(0);
   });
@@ -171,15 +183,7 @@ describe("RouterHTTPClient over TLS", () => {
   let s: ReturnType<typeof seams>;
 
   beforeAll(async () => {
-    const hosts: string[] = [];
-    s = seams(["unverifiable.example", tls.host], {
-      documentFetch: async (input) => {
-        const host = new URL(String(input)).host;
-        hosts.push(host);
-        return host === "unverifiable.example" ? new Response("no", { status: 503 }) : new Response(new Uint8Array([1]));
-      },
-    });
-    s.documentHosts = hosts;
+    s = seams(["unverifiable.example", tls.host], {}, ["unverifiable.example"]);
     client = await createRouterHTTPClient({ transport: { kind: "tls" } }, { ...s, verifier: verifier({ tls: TEST_PIN }) });
   });
 
@@ -189,7 +193,8 @@ describe("RouterHTTPClient over TLS", () => {
     expect(client.enclave).toBe(tls.host);
     expect(client.baseURL).toBe(`https://${tls.host}/`);
     expect(lastFacts(client)?.tlsPublicKeyFP).toBe(TEST_PIN);
-    expect(s.documentHosts.filter((h) => h === tls.host)).toHaveLength(1);
+    expect(s.documentHosts).toEqual(["unverifiable.example", tls.host]);
+    expect(s.routerCalls).toBe(2);
   });
 
   it("stops a verification call waiting when its signal aborts, rejecting with the signal's own reason and leaving the verification in place", async () => {
@@ -259,7 +264,7 @@ describe("RouterHTTPClient after a failed re-verification", () => {
     const res = await client.fetch(`${tls.origin}/v1/chat/completions`, { method: "POST", headers: { "x-raw": "1" }, body: BODY });
     expect(res.status).toBe(200);
     expect(tls.seen.length).toBe(seen + 1);
-    expect(s.listCalls).toBe(1);
+    expect(s.routerCalls).toBe(1);
     expect(s.documentHosts.every((h) => h === tls.host)).toBe(true);
     await client.close();
   });
@@ -320,7 +325,7 @@ describe("the router clients' default cache secret", () => {
     try {
       const s = seams([tls.host], { resolveSecret: undefined, verifier: verifier({ tls: TEST_PIN }) });
       await expect(createRouterHTTPClient({ transport: { kind: "tls" } }, s)).rejects.toBe(failure);
-      expect(s.listCalls).toBe(0);
+      expect(s.routerCalls).toBe(0);
       const client = await createRouterHTTPClient({ transport: { kind: "tls" } }, seams([tls.host], { resolveSecret: undefined, verifier: verifier({ tls: TEST_PIN }) }));
       expect(JSON.parse(await sent(client, BODY)).user_cache_secret).toMatch(/^[0-9a-f]{64}$/);
       await client.close();
@@ -389,7 +394,7 @@ describe("RouterHTTPClient over EHBP", () => {
     const client = await createRouterHTTPClient(
       { transport: { kind: "ehbp", proxyURL: `${ehbp.origin}/`, fetch: network.fetch } },
       { ...s, verifier: verifier({ tls: "ab".repeat(32), hpke: ehbp.publicKeyHex }) });
-    expect(s.listCalls).toBe(1);
+    expect(s.routerCalls).toBe(1);
     expect(s.documentHosts).toEqual(["router.example"]);
     expect(network.seen).toHaveLength(0);
 
@@ -441,7 +446,7 @@ describe("createClient", () => {
     for (const apiPath of ["", "v1/", "/v1/../admin"]) {
       await expect(createTinfoilClient({ apiKey: "k", apiPath }, { ...s, verifier: verifier({ tls: TEST_PIN }) }, {}), JSON.stringify(apiPath)).rejects.toThrow(/invalid API path/);
     }
-    expect(s.listCalls).toBe(0);
+    expect(s.routerCalls).toBe(0);
     expect(s.documentHosts).toEqual([]);
   });
 
@@ -459,7 +464,7 @@ describe("createClient", () => {
       await expect(failure).rejects.toBeInstanceOf(ConfigurationError);
       await expect(failure).rejects.toThrow(/belongs on a server; in a browser, give a bearerToken/);
     }
-    expect(s.listCalls).toBe(0);
+    expect(s.routerCalls).toBe(0);
     expect(s.documentHosts).toEqual([]);
     // A bearer token is the credential a worker holds; it is accepted there over sealed bodies.
     const tokened = await createTinfoilClient(

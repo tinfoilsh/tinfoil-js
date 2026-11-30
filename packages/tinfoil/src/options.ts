@@ -67,7 +67,7 @@ export interface EHBP {
    * is sealed, and the response that it returns is opened by the client; a
    * request without a body passes through it unsealed, as EHBP leaves it.
    * The method, URL and headers aren't sealed, so a relay sees them, the API
-   * key included. Attestation documents and the router list are still
+   * key included. Attestation documents and candidate routers are still
    * fetched with the runtime's fetch. Undefined selects the runtime's fetch.
    */
   readonly fetch?: Fetch;
@@ -83,9 +83,11 @@ export interface EHBP {
  * can make verification fail, but it can't make an enclave pass that
  * wouldn't pass otherwise.
  *
- * A client calls it for every verification: when it is created, whenever it
- * verifies again after an expiry or a key rotation, and, on the router
- * route, for each router that discovery tries and for the fallback.
+ * A client calls it for every verification that fetches a document: when
+ * it is created, whenever it verifies again after an expiry or a key
+ * rotation, and, on the router route, for the fallback. On the router
+ * route, the documents of the candidates that discovery tries come with
+ * each candidate instead (see {@link RouterAttestationFetcher}).
  * `signal` ends after 30 seconds. A verification can serve many requests,
  * so it isn't any one caller's: a caller's cancellation ends only that
  * caller's wait, and the fetch goes on until it settles or the 30 seconds
@@ -97,22 +99,49 @@ export interface EHBP {
 export type AttestationFetcher = (host: string, nonce: Uint8Array, options: { readonly signal: AbortSignal }) => Promise<Uint8Array>;
 
 /**
- * Obtains the candidate routers for router discovery, in place of the
- * client's fetch from `https://atc.tinfoil.sh/routers`; {@link routerListRelay}
- * returns one that fetches through a relay. The list isn't trusted: it only
- * proposes hosts, and discovery verifies each one before it uses it, tries
- * them for at most 30 seconds in all, and falls back to inference.tinfoil.sh
- * when none passes. A thrown error, or a result that isn't an array of
- * strings, counts as an empty list.
- *
- * An attestation document doesn't name the host that serves it, so the list
- * source is trusted not to name a host that would relay another router's
- * attestation: with EHBP, such a host would receive the request headers,
- * including the API key, although not the sealed bodies.
- *
- * `signal` ends when the caller's signal does, or after 30 seconds.
+ * A candidate router and its attestation document, which a
+ * {@link RouterAttestationFetcher} returns.
  */
-export type RouterListFetcher = (options: { readonly signal: AbortSignal }) => Promise<readonly string[]>;
+export interface RouterAttestation {
+  /** The router's host, with its port when it has one. */
+  readonly host: string;
+  /** The router's attestation document for the nonce, exactly as the router served it. */
+  readonly document: Uint8Array;
+}
+
+/**
+ * Obtains a candidate router for router discovery together with that
+ * router's attestation document, in place of the client's fetch from
+ * `https://atc.tinfoil.sh/router-attestation`;
+ * {@link routerAttestationRelay} returns one that fetches through a relay.
+ *
+ * Discovery calls it with a fresh 32-byte challenge `nonce` for each
+ * candidate, and with the hosts that it has rejected so far in `exclude`, in
+ * the order that it rejected them. It resolves to the host of a router that
+ * `exclude` doesn't name, with an optional port, and that router's document
+ * for `nonce`. Discovery verifies the document against `nonce` as the
+ * document of that host, so the fetcher only proposes a candidate: it can
+ * make verification fail, but it can't make a router pass that wouldn't
+ * pass otherwise. A router that fails verification is excluded from the
+ * next call. A thrown error, a host that isn't valid, a host that was
+ * excluded, or a document that isn't a `Uint8Array` of at most 32 MiB ends
+ * discovery with the fallback, inference.tinfoil.sh, and isn't reported.
+ * The fallback, and the chosen router whenever the client verifies it
+ * again, are verified through the client's `fetchAttestation`, or directly,
+ * never through this fetcher.
+ *
+ * An attestation document doesn't name the host that serves it, so the
+ * fetcher is trusted not to pair a host with another router's document:
+ * with EHBP, such a host would receive the request headers, including the
+ * API key, although not the sealed bodies. With TLS, it could only pass the
+ * connection through to the router that the document attests.
+ *
+ * `signal` ends when the caller's signal does, after 30 seconds, or when
+ * discovery's own 30-second deadline passes, and discovery stops waiting
+ * when it ends, even if the fetcher ignores it. When the caller's signal
+ * aborts, discovery rejects with its reason rather than fall back.
+ */
+export type RouterAttestationFetcher = (nonce: Uint8Array, exclude: readonly string[], options: { readonly signal: AbortSignal }) => Promise<RouterAttestation>;
 
 /**
  * Called with the verified facts of each verification that passes the
@@ -349,8 +378,9 @@ export interface RouterOptions {
   readonly policy?: Policy;
   /**
    * Called for each router tried during discovery and whenever the client
-   * verifies again. A rejection during discovery moves on to the next router;
-   * otherwise it fails verification as for an enclave client.
+   * verifies again. A rejection during discovery excludes that router and
+   * obtains another candidate; otherwise it fails verification as for an
+   * enclave client.
    */
   readonly verificationCheck?: VerificationCheck;
   /**
@@ -360,18 +390,23 @@ export interface RouterOptions {
    */
   readonly onVerificationAttempt?: OnVerificationAttempt;
   /**
-   * How the client obtains each attestation document, for every router that
-   * discovery tries, the fallback and every later verification; undefined
-   * fetches it directly from the router. See {@link AttestationFetcher}.
+   * How the client obtains the attestation documents of the fallback and of
+   * the chosen router whenever it verifies it again; undefined fetches them
+   * directly from the router. The documents of the candidates that
+   * discovery tries come from `fetchRouterAttestation` instead. See
+   * {@link AttestationFetcher}.
    */
   readonly fetchAttestation?: AttestationFetcher;
   /**
-   * How the client obtains its list of candidate routers; undefined fetches
-   * Tinfoil's list. Use {@link routerListRelay} to fetch through a relay, or
-   * a function of your own; see {@link RouterListFetcher}. Discovery runs
-   * whatever the list's source.
+   * How the client obtains each candidate router together with its
+   * attestation document; undefined fetches them from
+   * `https://atc.tinfoil.sh/router-attestation`. Use
+   * {@link routerAttestationRelay} to fetch through a relay, or a function
+   * of your own; see {@link RouterAttestationFetcher}. Discovery runs on its
+   * candidates as on Tinfoil's: it verifies each one, excludes the ones that
+   * fail from the next fetch, and falls back to inference.tinfoil.sh.
    */
-  readonly fetchRouterList?: RouterListFetcher;
+  readonly fetchRouterAttestation?: RouterAttestationFetcher;
   /**
    * The default prompt-cache scope. A non-empty `user_cache_secret` string
    * in a request's JSON body overrides it. Undefined or empty selects a

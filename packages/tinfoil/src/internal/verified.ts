@@ -87,11 +87,6 @@ export class VerifiedEnclave<T = void> {
     return this.#verified(signal, true, (e) => e.verifyDocument(document, nonce));
   }
 
-  /** Verifies like {@link reverify} but without the retry, so a caller trying several enclaves moves on quickly. */
-  verifyOnce(signal?: AbortSignal): Promise<State<T>> {
-    return this.#verified(signal, true, (e) => e.verifyOnce());
-  }
-
   /**
    * A copy of the report of the verification that requests are bound to now,
    * without I/O: the current verification while it is fresh and has not

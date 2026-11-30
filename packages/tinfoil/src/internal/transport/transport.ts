@@ -208,11 +208,6 @@ export class KeyedTransport {
     return (await this.#cache.verifyDocument(document, nonce, signal)).report.clone();
   }
 
-  /** Verifies like {@link reverify} but without the retry. */
-  async verifyOnce(signal?: AbortSignal): Promise<VerificationReport> {
-    return (await this.#cache.verifyOnce(signal)).report.clone();
-  }
-
   /** A copy of the report of the verification that requests are bound to now, or undefined; see {@link VerifiedEnclave.currentVerification}. */
   currentVerification(): VerificationReport | undefined {
     return this.#cache.currentVerification();

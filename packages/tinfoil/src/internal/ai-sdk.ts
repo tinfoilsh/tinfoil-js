@@ -14,7 +14,7 @@ import { apiBaseURL, validateAPIPath } from "./api-path.js";
 import { ConfigurationError } from "../errors.js";
 import { checkAPIKeyRuntime } from "./credential.js";
 import type { RuntimeGlobals } from "./platform.js";
-import type { EnclaveOptions, RouterListFetcher, RouterOptions } from "../options.js";
+import type { EnclaveOptions, RouterAttestationFetcher, RouterOptions } from "../options.js";
 import { createRouterHTTPClient, RouterHTTPClient, type RouterClientSeams } from "../router-client.js";
 import type { Trust } from "../trust.js";
 
@@ -56,14 +56,14 @@ export type TinfoilProviderOptions = TinfoilProviderBaseOptions &
         readonly enclave?: undefined;
         /** As for the router client's `userCacheSecret`. */
         readonly userCacheSecret?: string;
-        /** As for the router client's `fetchRouterList`. */
-        readonly fetchRouterList?: RouterListFetcher;
+        /** As for the router client's `fetchRouterAttestation`. */
+        readonly fetchRouterAttestation?: RouterAttestationFetcher;
       }
     | {
         /** Binds the provider to this enclave rather than the discovered router. */
         readonly enclave: TinfoilProviderEnclave;
         readonly userCacheSecret?: never;
-        readonly fetchRouterList?: never;
+        readonly fetchRouterAttestation?: never;
       }
   );
 
@@ -109,13 +109,13 @@ export async function createTinfoilProvider(options: TinfoilProviderOptions, sea
   };
   let client: EnclaveHTTPClient | RouterHTTPClient;
   if (options.enclave === undefined) {
-    client = await createRouterHTTPClient({ ...clientOptions, userCacheSecret: options.userCacheSecret, fetchRouterList: options.fetchRouterList }, seams);
+    client = await createRouterHTTPClient({ ...clientOptions, userCacheSecret: options.userCacheSecret, fetchRouterAttestation: options.fetchRouterAttestation }, seams);
   } else {
     if (typeof options.enclave !== "object" || options.enclave === null) throw new ConfigurationError("enclave must be an object with a host and a trust");
     // Untyped code can give both; an enclave client has no cache secret to apply it to.
     const secret = (options as { readonly userCacheSecret?: unknown }).userCacheSecret;
-    if ((options as { readonly fetchRouterList?: unknown }).fetchRouterList !== undefined) {
-      throw new ConfigurationError("fetchRouterList is the router's option; an enclave client discovers no router");
+    if ((options as { readonly fetchRouterAttestation?: unknown }).fetchRouterAttestation !== undefined) {
+      throw new ConfigurationError("fetchRouterAttestation is the router's option; an enclave client discovers no router");
     }
     if (secret !== undefined && secret !== "") {
       throw new ConfigurationError("userCacheSecret is the router's option; an enclave client never adds a user_cache_secret, so set it in each request body instead");
