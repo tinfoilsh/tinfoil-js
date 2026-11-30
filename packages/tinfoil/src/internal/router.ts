@@ -181,7 +181,13 @@ export async function fetchRouterAttestationFrom(base: string, nonce: Uint8Array
       throw new Error(`HTTP GET ${target}: ${response.status} ${response.statusText}`);
     }
     const host = response.headers.get(ROUTER_HOST_HEADER) ?? "";
-    checkRouterHost(host);
+    try {
+      checkRouterHost(host);
+    } catch (err) {
+      // The body is never read, so its stream and connection are released.
+      await response.body?.cancel();
+      throw err;
+    }
     const document = await readBounded(response, MAX_ATTESTATION_BYTES, "router attestation document");
     return { host, document };
   } catch (err) {

@@ -67,8 +67,9 @@ export interface EHBP {
    * is sealed, and the response that it returns is opened by the client; a
    * request without a body passes through it unsealed, as EHBP leaves it.
    * The method, URL and headers aren't sealed, so a relay sees them, the API
-   * key included. Attestation documents and candidate routers are still
-   * fetched with the runtime's fetch. Undefined selects the runtime's fetch.
+   * key included. Attestation documents and candidate routers are fetched
+   * with the runtime's fetch unless `fetchAttestation` or
+   * `fetchRouterAttestation` is set. Undefined selects the runtime's fetch.
    */
   readonly fetch?: Fetch;
 }

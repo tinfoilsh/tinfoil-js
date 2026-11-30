@@ -18,6 +18,7 @@ import {
   ROUTER_HOST_HEADER,
   type DiscoveryConfig,
 } from "../src/internal/router.js";
+import { MAX_ATTESTATION_BYTES } from "../src/internal/fetch.js";
 import { ehbpMode } from "../src/internal/transport/ehbp.js";
 import { tlsMode } from "../src/internal/transport/tls.js";
 import type { AttestationFetcher, Fetch, RouterAttestationFetcher, VerificationAttempt } from "../src/options.js";
@@ -223,7 +224,7 @@ describe("discoverRouter", () => {
     ["a host with a path", (_, nonce) => ({ host: "a.example/v1", document: documentFor("a.example", nonce) })],
     ["a host with user information", (_, nonce) => ({ host: "user@a.example", document: documentFor("a.example", nonce) })],
     ["a document that isn't bytes", () => ({ host: "a.example", document: "a document" })],
-    ["an oversized document", () => ({ host: "a.example", document: new Uint8Array((32 << 20) + 1) })],
+    ["an oversized document", () => ({ host: "a.example", document: new Uint8Array(MAX_ATTESTATION_BYTES + 1) })],
   ])("falls back after a fetch that returns %s, without obtaining another candidate", async (_, result) => {
     const routers = routerFetcher(result);
     const verified: string[] = [];
@@ -389,12 +390,21 @@ describe("fetchRouterAttestationFrom", () => {
     ["a URL as the host", () => routerResponse("doc", "https://router.example")],
     ["a host with a path", () => routerResponse("doc", "router.example/v1")],
     ["a host with a query", () => routerResponse("doc", "router.example?a=1")],
-    ["an oversized body", () => routerResponse(new Uint8Array((32 << 20) + 1), "router.example")],
+    ["an oversized body", () => routerResponse(new Uint8Array(MAX_ATTESTATION_BYTES + 1), "router.example")],
     ["a redirect to plaintext", () => new Response(null, { status: 302, headers: { location: "http://atc.tinfoil.sh/router-attestation" } })],
   ])("reports %s as a network error", async (_, respond) => {
     const err = await fetchRouterAttestationFrom(DEFAULT_ROUTER_BASE_URL, NONCE, [], async () => respond()).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(NetworkError);
     expect((err as Error).cause).toBeDefined();
+  });
+
+  it("releases the body of a response that names no valid router", async () => {
+    for (const host of [undefined, "https://router.example"]) {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({ cancel: () => void (cancelled = true) });
+      await expect(fetchRouterAttestationFrom(DEFAULT_ROUTER_BASE_URL, NONCE, [], async () => routerResponse(body, host))).rejects.toBeInstanceOf(NetworkError);
+      expect(cancelled).toBe(true);
+    }
   });
 
   it("reports an unreachable endpoint as a network error with the cause in the chain", async () => {
