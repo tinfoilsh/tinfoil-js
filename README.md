@@ -93,10 +93,10 @@ const client = new OpenAIClient(router, { bearerToken: "<SESSION_TOKEN>" });
 
 ### A page that contacts only your own origin
 
-By default a client also fetches each enclave's attestation document directly from the enclave, and the router client fetches its list of candidate routers from `https://atc.tinfoil.sh/routers`. A page under a strict content security policy, or one that shouldn't reveal its users' IP addresses to enclaves, can send all three kinds of request to your own origin instead:
+By default a client also fetches each enclave's attestation document directly from the enclave, and the router client fetches each candidate router together with its attestation document from `https://atc.tinfoil.sh/router-attestation`. A page under a strict content security policy, or one that shouldn't reveal its users' IP addresses to enclaves, can send all three kinds of request to your own origin instead:
 
 ```typescript
-import { attestationRelay, RouterHTTPClient, routerListRelay } from "tinfoil";
+import { attestationRelay, RouterHTTPClient, routerAttestationRelay } from "tinfoil";
 import { OpenAIClient } from "tinfoil/openai";
 
 const router = await RouterHTTPClient.create({
@@ -104,8 +104,8 @@ const router = await RouterHTTPClient.create({
   transport: { kind: "ehbp", proxyURL: "https://app.example/tinfoil/proxy" },
   // GET /tinfoil/.well-known/tinfoil-attestation?nonce=…&enclave=…
   fetchAttestation: attestationRelay("https://app.example/tinfoil"),
-  // GET /tinfoil/routers
-  fetchRouterList: routerListRelay("https://app.example/tinfoil"),
+  // GET /tinfoil/router-attestation?nonce=…&exclude=…
+  fetchRouterAttestation: routerAttestationRelay("https://app.example/tinfoil"),
 });
 const client = new OpenAIClient(router, { bearerToken: "<SESSION_TOKEN>" });
 ```
@@ -114,11 +114,11 @@ Your server implements three endpoints:
 
 | Endpoint | Forwards to |
 |---|---|
-| The proxy (`proxyURL`) | The router named in the `X-Tinfoil-Enclave-Url` header, adding your API key. Forward only to the router hosts that you expect (those of Tinfoil's router list and `inference.tinfoil.sh`), since the header comes from the page and your API key goes wherever it names. Request and response bodies stay sealed |
+| The proxy (`proxyURL`) | The router named in the `X-Tinfoil-Enclave-Url` header, adding your API key. Forward only to the router hosts that you expect (Tinfoil's routers and `inference.tinfoil.sh`), since the header comes from the page and your API key goes wherever it names. Request and response bodies stay sealed |
 | `{relay}/.well-known/tinfoil-attestation?nonce={hex}&enclave={host}` | `https://{host}/.well-known/tinfoil-attestation?nonce={hex}`, returning the body unchanged. Forward only to the enclave hosts that you expect, so that the relay isn't an open proxy |
-| `{relay}/routers` | `https://atc.tinfoil.sh/routers`, returning the body unchanged |
+| `{relay}/router-attestation?nonce={hex}[&exclude={hosts}]` | `https://atc.tinfoil.sh/router-attestation` with the same query, returning the status, the body and the `Tinfoil-Router-Host` header unchanged. A relay on another origin than the page must also send `Access-Control-Expose-Headers: Tinfoil-Router-Host`, as Tinfoil's endpoint does, since a browser hides any other response header from the page; without it, discovery falls back to `inference.tinfoil.sh` |
 
-The relays aren't trusted with anything: the client verifies every document that the relay returns, as it verifies one that it fetched itself: the document must answer the client's fresh nonce and pass the router's trust and policy. The router list only proposes candidates: discovery still verifies each one, and falls back to `inference.tinfoil.sh` when none passes. The proxy is trusted with what EHBP leaves unsealed: it sees the method, URL and headers of each request, including the page's bearer token, and adds your API key, so it is part of your own trusted server. One residual trust in the router list remains: a document doesn't name the host that served it, so the list's source is trusted not to name a host that relays another router's attestation, which would then receive the request headers, including the bearer token, although not the sealed bodies. Relay URLs follow the proxy URL's rules: HTTPS, or HTTP only to localhost or a loopback address, with no user information, query or fragment; `attestationRelay` and `routerListRelay` throw a `ConfigurationError` for a bad one when they are called. `fetchAttestation` and `fetchRouterList` also take a function of your own: `(host, nonce, { signal }) => Promise<Uint8Array>` and `({ signal }) => Promise<string[]>`. An `EnclaveHTTPClient` takes `fetchAttestation` too.
+The relays aren't trusted to make anything pass: the client verifies every document that a relay returns, as it verifies one that it fetched itself: the document must answer the client's fresh nonce and pass the router's trust and policy. The router attestation relay only proposes candidates: discovery verifies each one, asks for another while excluding each router that fails, and falls back to `inference.tinfoil.sh` when a fetch fails or 30 seconds pass. The chosen router's later verifications, and the fallback's, go through `fetchAttestation`. The proxy is trusted with what EHBP leaves unsealed: it sees the method, URL and headers of each request, including the page's bearer token, and adds your API key, so it is part of your own trusted server. One residual trust in the router source remains: a document doesn't name the host that served it, so the source, Tinfoil's endpoint or your relay, is trusted not to pair a host with another router's document; that host would then receive the request headers, including the bearer token, although not the sealed bodies. Relay URLs follow the proxy URL's rules: HTTPS, or HTTP only to localhost or a loopback address, with no user information, query or fragment; `attestationRelay` and `routerAttestationRelay` throw a `ConfigurationError` for a bad one when they are called. `fetchAttestation` and `fetchRouterAttestation` also take a function of your own: `(host, nonce, { signal }) => Promise<Uint8Array>` and `(nonce, exclude, { signal }) => Promise<{ host, document }>`. A `fetchRouterAttestation` function that throws, or that returns an invalid or excluded host, ends discovery with the fallback, and its error isn't reported. An `EnclaveHTTPClient` takes `fetchAttestation` too.
 
 Browsers use the EHBP transport, the default and the only one available there. The package's type declarations are shared with the Node build, so a browser project type-checks a few names that throw a `ConfigurationError` when called: `createWebSocket` and `pinnedWebSocketOptions` (a verified WebSocket pins the server certificate, which browsers don't expose to scripts), `createRealtimeWebSocket` (a realtime session runs over such a WebSocket), and `transport: { kind: "tls" }` (the TLS transport pins the server certificate too; EHBP seals request and response bodies to the enclave's key instead).
 
@@ -168,7 +168,7 @@ import { RouterHTTPClient } from "tinfoil";
 const client = await RouterHTTPClient.create({ transport: { kind: "ehbp", fetch: nativeFetch } });
 ```
 
-The client verifies the enclave and seals each request body before calling it, and opens the response that it returns; attestation documents and the router list are still fetched with the runtime's fetch, unless `fetchAttestation` or `fetchRouterList` is set, and the gateway catalog is always fetched with it. The function must return a standard `Response` and honour the request's signal, and a relay must pass the sealed body and the protocol headers through unchanged. The method, URL and headers aren't sealed, so a relay sees the API key: use only a relay that you trust, over HTTPS. A request without a body passes through it unsealed, as EHBP leaves it. The TLS transport has no `fetch`, since it pins the connection itself.
+The client verifies the enclave and seals each request body before calling it, and opens the response that it returns; attestation documents and candidate routers are still fetched with the runtime's fetch, unless `fetchAttestation` or `fetchRouterAttestation` is set, and the gateway catalog is always fetched with it. The function must return a standard `Response` and honour the request's signal, and a relay must pass the sealed body and the protocol headers through unchanged. The method, URL and headers aren't sealed, so a relay sees the API key: use only a relay that you trust, over HTTPS. A request without a body passes through it unsealed, as EHBP leaves it. The TLS transport has no `fetch`, since it pins the connection itself.
 
 ## Errors
 
