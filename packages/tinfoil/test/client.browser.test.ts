@@ -312,8 +312,8 @@ describe("RouterHTTPClient in a browser", () => {
   });
 
   it("accepts only the canonical spelling of a bracketed IPv6 router host, as the URL parser here serializes it", () => {
-    for (const host of ["[2001:db8::1]", "[2001:DB8::1]:443", "[::1]"]) expect(isRouterHost(host), host).toBe(true);
-    for (const host of ["[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]", "[fe80::1%25en0]", "[192.0.2.1]", "[::1]:0"]) expect(isRouterHost(host), host).toBe(false);
+    for (const host of ["[2001:db8::1]", "[2001:DB8::1]:8443", "[::1]"]) expect(isRouterHost(host), host).toBe(true);
+    for (const host of ["[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]", "[fe80::1%25en0]", "[192.0.2.1]", "[::1]:0", "[::1]:443", "[::ffff:192.0.2.1]", "[::ffff:c000:201]"]) expect(isRouterHost(host), host).toBe(false);
   });
 
   it("falls back when the relay's response doesn't expose the router's host to the page, or repeats it", async () => {

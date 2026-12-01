@@ -384,7 +384,7 @@ describe("discoverRouter", () => {
 });
 
 describe("isRouterHost", () => {
-  it.each(["router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443", "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]", "0.0.0.0", "255.255.255.255", "1x.example", "a.0b"])("accepts %s", (host) => {
+  it.each(["router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:8443", "[2001:db8::1]", "[2001:DB8::1]:8443", "[::1]", "a.example:444", "a.example:4430", "0.0.0.0", "255.255.255.255", "1x.example", "a.0b"])("accepts %s", (host) => {
     expect(isRouterHost(host)).toBe(true);
   });
 
@@ -418,6 +418,13 @@ describe("isRouterHost", () => {
     "a.example:65536",
     "a.example:+443",
     "a:b:c",
+    "a.example:443",
+    "[::1]:443",
+    "192.0.2.1:443",
+    "[2001:DB8::1]:443",
+    "[::ffff:192.0.2.1]",
+    "[::ffff:c000:201]",
+    "[::FFFF:192.0.2.1]:8443",
     "127.1",
     "127.000.0.1",
     "256.0.0.1",

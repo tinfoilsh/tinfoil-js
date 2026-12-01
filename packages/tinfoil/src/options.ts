@@ -125,9 +125,9 @@ export interface RouterAttestation {
  * a name whose last label is all digits or begins with `0x` must be an IPv4
  * address in dotted-decimal form, with no leading zero)
  * or a bracketed IPv6 address in its canonical RFC 5952 form, compared
- * without regard to case, with no zone,
- * optionally followed by `:` and a port from 1 to 65535 with no leading
- * zero. Discovery verifies the document against `nonce` as the
+ * without regard to case, with no zone and not IPv4-mapped, optionally
+ * followed by `:` and a port from 1 to 65535 with no leading zero, other
+ * than the default 443, which is left out. Discovery verifies the document against `nonce` as the
  * document of that host, so the fetcher only proposes a candidate: it can
  * make verification fail, but it can't make a router pass that wouldn't
  * pass otherwise. A router that fails verification is excluded from the

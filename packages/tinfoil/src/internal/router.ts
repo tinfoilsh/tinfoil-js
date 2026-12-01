@@ -152,9 +152,9 @@ const LABEL = /^[A-Za-z0-9-]{1,63}$/;
  * at most 253 characters in all; a name whose last label is all digits or
  * begins with `0x` must be an IPv4 address in dotted-decimal form, four
  * labels from 0 to 255 with no leading zero), or a bracketed IPv6 address in its
- * canonical RFC 5952 form, compared without regard to case and with no
- * zone, optionally followed by `:` and a port from 1 to 65535 with no
- * leading zero.
+ * canonical RFC 5952 form, compared without regard to case, with no zone
+ * and not IPv4-mapped, optionally followed by `:` and a port from 1 to
+ * 65535 with no leading zero, other than 443, which is left out.
  */
 export function isRouterHost(host: string): boolean {
   if (host.startsWith("[")) {
@@ -170,6 +170,9 @@ export function isRouterHost(host: string): boolean {
     } catch {
       return false;
     }
+    // An IPv4-mapped address (::ffff:0:0/96) is refused in any form, since
+    // URL parsers write its canonical form differently.
+    if (/^\[::ffff:[0-9a-f]{1,4}:[0-9a-f]{1,4}\]$/.test(canonical)) return false;
     if (canonical !== `[${literal.toLowerCase()}]`) return false;
     return rest === "" || (rest.startsWith(":") && isPort(rest.slice(1)));
   }
@@ -189,9 +192,9 @@ export function isRouterHost(host: string): boolean {
   return true;
 }
 
-/** Whether `s` is a port from 1 to 65535 in decimal digits with no leading zero. */
+/** Whether `s` is a port from 1 to 65535 in decimal digits with no leading zero, other than 443, the default, which is left out. */
 function isPort(s: string): boolean {
-  return /^[1-9][0-9]{0,4}$/.test(s) && Number(s) <= 65535;
+  return /^[1-9][0-9]{0,4}$/.test(s) && Number(s) <= 65535 && s !== "443";
 }
 
 /** The fetcher for Tinfoil's router endpoint. */
