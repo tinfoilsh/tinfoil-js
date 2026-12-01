@@ -132,6 +132,23 @@ describe("discoverRouter", () => {
     }
   });
 
+  it.each([
+    ["two different hosts", ["a.example", "b.example"]],
+    ["the same host twice", ["a.example", "a.example"]],
+  ])("falls back after a response from Tinfoil's endpoint that repeats the router's host header, naming %s", async (_, hosts) => {
+    let calls = 0;
+    const routerFetch: Fetch = async (input) => {
+      calls++;
+      const nonce = Buffer.from(new URL(String(input)).searchParams.get("nonce")!, "hex");
+      return new Response(documentFor("a.example", nonce) as BodyInit, { headers: new Headers(hosts.map((h): [string, string] => [ROUTER_HOST_HEADER, h])) });
+    };
+    const verified: string[] = [];
+    const transport = await discoverRouter(config({ routerFetch, onVerificationAttempt: (host) => verified.push(host) }));
+    expect(transport.enclave().host()).toBe(FALLBACK_ROUTER_HOST);
+    expect(calls).toBe(1);
+    expect(verified).toEqual([]);
+  });
+
   it("keeps the first candidate that verifies, already verified from the document that came with it", async () => {
     const pins: Pin[] = [];
     const routers = proposing(["router.example"]);
@@ -396,6 +413,15 @@ describe("fetchRouterAttestationFrom", () => {
     const err = await fetchRouterAttestationFrom(DEFAULT_ROUTER_BASE_URL, NONCE, [], async () => respond()).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(NetworkError);
     expect((err as Error).cause).toBeDefined();
+  });
+
+  it.each([
+    ["two different hosts", ["a.example", "b.example"]],
+    ["the same host twice", ["a.example", "a.example"]],
+  ])("reports a response that repeats the router's host header, naming %s, as a network error", async (_, hosts) => {
+    const headers = new Headers(hosts.map((h): [string, string] => [ROUTER_HOST_HEADER, h]));
+    const err = await fetchRouterAttestationFrom(DEFAULT_ROUTER_BASE_URL, NONCE, [], async () => new Response("doc", { headers })).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
   });
 
   it("releases the body of a response that names no valid router", async () => {

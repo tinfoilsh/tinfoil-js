@@ -310,14 +310,20 @@ describe("RouterHTTPClient in a browser", () => {
     await client.close();
   });
 
-  it("falls back when the relay's response doesn't expose the router's host to the page", async () => {
-    const hidden: Fetch = async () => new Response(new Uint8Array([1]));
-    const client = await createRouterHTTPClient(
-      { fetchRouterAttestation: browserEntry.routerAttestationRelay("https://app.example/tinfoil", { fetch: hidden }) },
-      { ...seams(), routerFetch: undefined, verifier: verifier(peer.publicKeyHex) },
-    );
-    expect(client.enclave).toBe("inference.tinfoil.sh");
-    await client.close();
+  it("falls back when the relay's response doesn't expose the router's host to the page, or repeats it", async () => {
+    const responses: (() => Response)[] = [
+      () => new Response(new Uint8Array([1])),
+      () => new Response(new Uint8Array([1]), { headers: [["Tinfoil-Router-Host", ENCLAVE], ["Tinfoil-Router-Host", "other.example"]] }),
+      () => new Response(new Uint8Array([1]), { headers: [["Tinfoil-Router-Host", ENCLAVE], ["Tinfoil-Router-Host", ENCLAVE]] }),
+    ];
+    for (const respond of responses) {
+      const client = await createRouterHTTPClient(
+        { fetchRouterAttestation: browserEntry.routerAttestationRelay("https://app.example/tinfoil", { fetch: async () => respond() }) },
+        { ...seams(), routerFetch: undefined, verifier: verifier(peer.publicKeyHex) },
+      );
+      expect(client.enclave).toBe("inference.tinfoil.sh");
+      await client.close();
+    }
   });
 });
 

@@ -167,7 +167,7 @@ export function routerAttestationURL(base: string, nonce: Uint8Array, exclude: r
  * through the standard `Headers` API, so a browser reads it from another
  * origin only when the response exposes it with
  * `Access-Control-Expose-Headers`. Any failure, including an error status
- * or a missing or invalid host, is a {@link NetworkError}, except that a
+ * or a missing, repeated or invalid host, is a {@link NetworkError}, except that a
  * fetch that stops because `signal` aborted rejects with the signal's
  * reason. A nonce that isn't a challenge is a {@link ConfigurationError}.
  */
