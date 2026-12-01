@@ -120,7 +120,12 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promi
   });
 }
 
-/** GET `url` with the SDK headers, following at most ten HTTPS redirects, within `timeoutMs` or until `signal` aborts. */
+/**
+ * GET `url` with the SDK headers, following at most ten HTTPS redirects,
+ * within `timeoutMs` or until `signal` aborts. The request carries no
+ * cookies or other credentials, even to a relay on the page's own origin,
+ * so that nothing in it identifies the caller.
+ */
 export async function getFollowingRedirects(url: string, fetchImpl: Fetch, signal: AbortSignal | undefined, timeoutMs: number = ATTESTATION_FETCH_TIMEOUT_MS): Promise<Response> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
@@ -129,6 +134,7 @@ export async function getFollowingRedirects(url: string, fetchImpl: Fetch, signa
     const response = await fetchImpl(target, {
       method: "GET",
       redirect: "manual",
+      credentials: "omit",
       headers: { [SDK_NAME_HEADER]: SDK_NAME, [SDK_VERSION_HEADER]: SDK_VERSION },
       signal: combined,
     });
