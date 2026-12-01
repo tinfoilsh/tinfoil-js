@@ -141,7 +141,21 @@ async function fetchCandidate(fetcher: RouterAttestationFetcher, nonce: Uint8Arr
  */
 function checkRouterHost(host: unknown): asserts host is string {
   if (host === undefined || host === null || host === "") throw new Error(`router fetch named no router: missing ${ROUTER_HOST_HEADER}`);
-  if (typeof host !== "string" || !isRouterHost(host)) throw new Error(`invalid router host ${JSON.stringify(host)}: want a DNS name or IP address with an optional port`);
+  if (typeof host !== "string" || !isRouterHost(host)) throw new Error(`invalid router host ${quoteHost(host)}: want a DNS name or IP address with an optional port`);
+}
+
+/** How many characters of an invalid router host its error quotes. */
+const QUOTED_HOST_CHARS = 256;
+
+/**
+ * `host` quoted for an error message: a string up to its first
+ * {@link QUOTED_HOST_CHARS} characters, followed by "…" when it is longer,
+ * since a caller's fetcher can name a host of any length, and anything else
+ * by its type.
+ */
+function quoteHost(host: unknown): string {
+  if (typeof host !== "string") return `of type ${typeof host}`;
+  return JSON.stringify(host.length > QUOTED_HOST_CHARS ? `${host.slice(0, QUOTED_HOST_CHARS)}…` : host);
 }
 
 const LABEL = /^[A-Za-z0-9-]{1,63}$/;
