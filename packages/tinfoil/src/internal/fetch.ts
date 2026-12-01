@@ -38,8 +38,10 @@ export function checkTarget(host: string, nonce: Uint8Array): void {
  * GET the attestation document with the SDK headers, following at most ten
  * HTTPS redirects, within 30 seconds, capped at 32 MiB while the body
  * streams. A bad host or nonce is a {@link ConfigurationError}; everything
- * else that fails is a {@link NetworkError}. `signal` ends the fetch early;
- * the timeout applies either way.
+ * else that fails is a {@link NetworkError}, except that a fetch that stops
+ * because `signal` aborted rejects with the signal's reason. `signal` ends
+ * the fetch early; the timeout applies either way, and a fetch that it ends
+ * is a {@link NetworkError}.
  */
 export async function fetchDocument(host: string, nonce: Uint8Array, fetchImpl: Fetch = fetch, signal?: AbortSignal): Promise<Uint8Array> {
   return fetchDocumentAt(attestationURL(host, nonce), fetchImpl, signal);
@@ -48,7 +50,7 @@ export async function fetchDocument(host: string, nonce: Uint8Array, fetchImpl: 
 /**
  * GET the attestation document at `target` under the bounds of a direct
  * fetch; anything that fails is a {@link NetworkError}, unless it already is
- * an SDK error.
+ * an SDK error or `signal` aborted, which rejects with the signal's reason.
  */
 async function fetchDocumentAt(target: string, fetchImpl: Fetch, signal: AbortSignal | undefined): Promise<Uint8Array> {
   try {
@@ -59,6 +61,8 @@ async function fetchDocumentAt(target: string, fetchImpl: Fetch, signal: AbortSi
     }
     return await readBounded(response, MAX_ATTESTATION_BYTES, "attestation document");
   } catch (err) {
+    // The caller's cancellation passes through, with no category.
+    if (signal?.aborted) throw signal.reason;
     if (err instanceof TinfoilError) throw err;
     throw new NetworkError(messageOf(err), { cause: err });
   }
@@ -68,7 +72,8 @@ async function fetchDocumentAt(target: string, fetchImpl: Fetch, signal: AbortSi
  * GET the attestation document of `host` for `nonce` through the relay at
  * `relayURL`, a validated base URL ending with `/`, under the bounds of a
  * direct fetch. A bad host or nonce is a {@link ConfigurationError};
- * everything else that fails is a {@link NetworkError}.
+ * everything else that fails is a {@link NetworkError}, except that a fetch
+ * that stops because `signal` aborted rejects with the signal's reason.
  */
 export async function fetchRelayedDocument(relayURL: string, host: string, nonce: Uint8Array, fetchImpl: Fetch, signal?: AbortSignal): Promise<Uint8Array> {
   checkTarget(host, nonce);

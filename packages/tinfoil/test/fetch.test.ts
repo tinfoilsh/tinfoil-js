@@ -2,8 +2,8 @@
  * Fetching an attestation document: the request it sends, the redirects it
  * follows and refuses, the size cap, and how failures are classified.
  */
-import { describe, expect, it } from "vitest";
-import { ConfigurationError, NetworkError } from "../src/errors.js";
+import { describe, expect, it, vi } from "vitest";
+import { ConfigurationError, findTinfoilError, NetworkError } from "../src/errors.js";
 import { attestationURL, fetchDocument, isAuthority, MAX_ATTESTATION_BYTES, SDK_NAME_HEADER, SDK_VERSION_HEADER } from "../src/internal/fetch.js";
 import type { Fetch } from "../src/options.js";
 import { SDK_NAME, SDK_VERSION } from "../src/version.js";
@@ -150,9 +150,23 @@ describe("fetchDocument", () => {
     const reason = new Error("caller gave up");
     controller.abort(reason);
     const err = await pending.catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(NetworkError);
-    expect((err as Error).message).toMatch(/caller gave up/);
-    expect((err as Error).cause).toBe(reason);
+    expect(err).toBe(reason);
+    expect(findTinfoilError(err)).toBeUndefined();
     expect(given[0]!.aborted).toBe(true);
+  });
+
+  it("reports the SDK's own timeout as a network error, with or without a caller's signal", async () => {
+    for (const callerSignal of [undefined, new AbortController().signal]) {
+      const timer = new AbortController();
+      const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timer.signal);
+      try {
+        const waiting: Fetch = (_input, init) => new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true }));
+        const pending = fetchDocument("enclave.example", nonce, waiting, callerSignal);
+        timer.abort(new DOMException("The operation timed out.", "TimeoutError"));
+        await expect(pending).rejects.toBeInstanceOf(NetworkError);
+      } finally {
+        timeout.mockRestore();
+      }
+    }
   });
 });
