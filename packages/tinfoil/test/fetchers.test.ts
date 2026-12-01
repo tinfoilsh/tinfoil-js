@@ -4,9 +4,9 @@
  * caller's fetchers for every verification and for discovery, with their
  * errors in the client's categories.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createEnclaveHTTPClient } from "../src/enclave-client.js";
-import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
+import { AttestationError, ConfigurationError, findTinfoilError, NetworkError } from "../src/errors.js";
 import { attestationRelay, routerAttestationRelay } from "../src/fetchers.js";
 import type { AttestationFetcher, Fetch, RouterAttestationFetcher } from "../src/options.js";
 import { createRouterHTTPClient } from "../src/router-client.js";
@@ -53,6 +53,9 @@ const forbidden: Fetch = async (input) => {
   throw new Error(`fetched directly: ${String(input)}`);
 };
 
+/** A fetch that waits, as a network fetch does, until the signal that it was given aborts, and then rejects with its reason. */
+const hanging: Fetch = (_input, init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+
 describe("attestationRelay", () => {
   it.each([
     ["https://app.example/tinfoil", "https://app.example/tinfoil/.well-known/tinfoil-attestation"],
@@ -92,6 +95,28 @@ describe("attestationRelay", () => {
       const err = await attestationRelay("https://app.example", { fetch })("enclave.example", NONCE, { signal }).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(NetworkError);
       expect((err as Error).cause).toBeDefined();
+    }
+  });
+
+  it("rejects with the caller's cancellation when the caller calls it directly and cancels", async () => {
+    const controller = new AbortController();
+    const reason = new Error("gave up");
+    const pending = attestationRelay("https://app.example", { fetch: hanging })("enclave.example", NONCE, { signal: controller.signal });
+    controller.abort(reason);
+    const err = await pending.catch((e: unknown) => e);
+    expect(err).toBe(reason);
+    expect(findTinfoilError(err)).toBeUndefined();
+  });
+
+  it("reports the SDK's own timeout as a network error when the caller's signal hasn't aborted", async () => {
+    const timer = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timer.signal);
+    try {
+        const pending = attestationRelay("https://app.example", { fetch: hanging })("enclave.example", NONCE, { signal: new AbortController().signal });
+      timer.abort(new DOMException("The operation timed out.", "TimeoutError"));
+      await expect(pending).rejects.toBeInstanceOf(NetworkError);
+    } finally {
+      timeout.mockRestore();
     }
   });
 
@@ -170,7 +195,6 @@ describe("routerAttestationRelay", () => {
   it("rejects with the caller's cancellation when the caller calls it directly and cancels", async () => {
     const controller = new AbortController();
     const reason = new Error("gave up");
-    const hanging: Fetch = (_input, init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
     const pending = routerAttestationRelay("https://app.example", { fetch: hanging })(NONCE, [], { signal: controller.signal });
     controller.abort(reason);
     await expect(pending).rejects.toBe(reason);
@@ -336,13 +360,13 @@ describe("a router client with fetchAttestation and fetchRouterAttestation", () 
     const reason = new Error("gave up");
     let started!: () => void;
     const fetching = new Promise<void>((resolve) => (started = resolve));
-    const hanging: Fetch = (_input, init) =>
+    const hangingOnceStarted: Fetch = (_input, init) =>
       new Promise((_, reject) => {
         started();
         init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
       });
     const pending = createRouterHTTPClient(
-      { transport: { kind: "tls" }, signal: controller.signal, fetchRouterAttestation: routerAttestationRelay("https://app.example", { fetch: hanging }) },
+      { transport: { kind: "tls" }, signal: controller.signal, fetchRouterAttestation: routerAttestationRelay("https://app.example", { fetch: hangingOnceStarted }) },
       { documentFetch: forbidden, routerFetch: forbidden, verifier: verifier() },
     );
     await fetching;
