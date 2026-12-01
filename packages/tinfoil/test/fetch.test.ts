@@ -56,12 +56,13 @@ describe("isAuthority", () => {
 describe("fetchDocument", () => {
   const endpoint = `https://enclave.example/.well-known/tinfoil-attestation?nonce=${nonceHex}`;
 
-  it("sends a GET with the SDK headers and manual redirects, and returns the body", async () => {
+  it("sends a GET with the SDK headers, no credentials and manual redirects, and returns the body", async () => {
     const { fetch, calls } = routed({ [endpoint]: () => new Response(new Uint8Array([1, 2, 3])) });
     expect(await fetchDocument("enclave.example", nonce, fetch)).toEqual(new Uint8Array([1, 2, 3]));
     expect(calls).toHaveLength(1);
     expect(calls[0]!.init?.method).toBe("GET");
     expect(calls[0]!.init?.redirect).toBe("manual");
+    expect(calls[0]!.init?.credentials).toBe("omit");
     expect(calls[0]!.init?.headers).toEqual({ [SDK_NAME_HEADER]: SDK_NAME, [SDK_VERSION_HEADER]: SDK_VERSION });
     expect(calls[0]!.init?.signal).toBeInstanceOf(AbortSignal);
   });

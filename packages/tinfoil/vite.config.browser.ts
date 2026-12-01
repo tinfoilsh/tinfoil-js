@@ -37,8 +37,30 @@ export function browserField(): Plugin {
   };
 }
 
+/** Where {@link cookieEchoRelay} answers, on the test server's origin, which is the page's own; the browser tests name the same path. */
+const COOKIE_ECHO_RELAY_PATH = "/__test-relay/";
+
+/**
+ * A relay on the page's own origin that answers each attestation and router
+ * attestation request with the `Cookie` header that it received, or an empty
+ * body when there was none, so that a browser test can see what the browser
+ * attached.
+ */
+function cookieEchoRelay(): Plugin {
+  return {
+    name: "tinfoil-cookie-echo-relay",
+    configureServer(server) {
+      server.middlewares.use(COOKIE_ECHO_RELAY_PATH, (req, res) => {
+        res.setHeader("Tinfoil-Router-Host", "router.example");
+        res.setHeader("Cache-Control", "no-store");
+        res.end(req.headers.cookie ?? "");
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [browserField()],
+  plugins: [browserField(), cookieEchoRelay()],
   optimizeDeps: {
     include: ["openai", "ai", "@ai-sdk/openai-compatible"],
   },

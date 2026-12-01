@@ -76,6 +76,7 @@ describe("attestationRelay", () => {
     expect(request.headers.get("tinfoil-sdk")).toBeTruthy();
     expect(request.headers.get("tinfoil-sdk-version")).toBeTruthy();
     expect(request.headers.has("authorization")).toBe(false);
+    expect(request.credentials).toBe("omit");
   });
 
   it("reports an error status, an unreachable relay and a redirect to plaintext as a network error", async () => {
@@ -145,6 +146,7 @@ describe("routerAttestationRelay", () => {
     expect(request.headers.get("tinfoil-sdk-version")).toBeTruthy();
     expect(request.headers.has("authorization")).toBe(false);
     expect(request.headers.has("cookie")).toBe(false);
+    expect(request.credentials).toBe("omit");
   });
 
   it("reports an error status, a body over the size limit, a missing or invalid host, an unreachable relay and a redirect to plaintext as a network error", async () => {
