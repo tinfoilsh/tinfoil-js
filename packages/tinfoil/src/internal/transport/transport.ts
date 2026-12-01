@@ -198,9 +198,14 @@ export class KeyedTransport {
     return (await this.#cache.reverify(signal)).report.clone();
   }
 
-  /** Verifies like {@link reverify} but without the retry. */
-  async verifyOnce(signal?: AbortSignal): Promise<VerificationReport> {
-    return (await this.#cache.verifyOnce(signal)).report.clone();
+  /**
+   * Verifies `document`, the enclave's attestation document for `nonce`,
+   * which the caller obtained, and publishes the outcome as {@link reverify}
+   * does, so that a verification that passes admits requests without
+   * another. It makes one attempt; see {@link Enclave.verifyDocument}.
+   */
+  async verifyDocument(document: Uint8Array, nonce: Uint8Array, signal?: AbortSignal): Promise<VerificationReport> {
+    return (await this.#cache.verifyDocument(document, nonce, signal)).report.clone();
   }
 
   /** A copy of the report of the verification that requests are bound to now, or undefined; see {@link VerifiedEnclave.currentVerification}. */

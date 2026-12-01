@@ -1,16 +1,16 @@
 /**
- * Relay helpers for the `fetchAttestation` and `fetchRouterList` options:
- * fetchers that reach an enclave's attestation document and Tinfoil's router
- * list through a relay, such as an endpoint on the application's own origin
- * that forwards each request. With an EHBP `proxyURL` on the same origin, a
+ * Relay helpers for the `fetchAttestation` and `fetchRouterAttestation`
+ * options: fetchers that reach an enclave's attestation document, and a
+ * candidate router together with its document, through a relay, such as an
+ * endpoint on the application's own origin that forwards each request. With an EHBP `proxyURL` on the same origin, a
  * client in a browser then contacts nothing else, as a strict content
  * security policy requires.
  */
 import { ConfigurationError } from "./errors.js";
 import { fetchRelayedDocument } from "./internal/fetch.js";
-import { fetchRouterListFrom, ROUTER_LIST_PATH } from "./internal/router.js";
+import { fetchRouterAttestationFrom } from "./internal/router.js";
 import { normalizeBaseURL, validateBaseURL } from "./internal/transport/base-url.js";
-import type { AttestationFetcher, Fetch, RouterListFetcher } from "./options.js";
+import type { AttestationFetcher, Fetch, RouterAttestationFetcher } from "./options.js";
 
 /** Configures a relay helper. */
 export interface RelayOptions {
@@ -62,17 +62,36 @@ export function attestationRelay(url: string, options?: RelayOptions): Attestati
 }
 
 /**
- * A {@link RouterListFetcher} that fetches the router list through the relay
- * at `url`, which should forward the request to
- * `https://atc.tinfoil.sh/routers`. It sends `GET {url}/routers`, the path
+ * A {@link RouterAttestationFetcher} that fetches candidate routers through
+ * the relay at `url`, which should forward each request to
+ * `https://atc.tinfoil.sh/router-attestation` with the same query, and
+ * return the status, the body and the `Tinfoil-Router-Host` header
+ * unchanged. For each candidate it sends
+ * `GET {url}/router-attestation?nonce={nonce}&exclude={hosts}`, the path
  * joined under the path of `url` as {@link attestationRelay} joins its own,
- * and parses the response as a direct fetch's: a JSON array of host strings
- * of at most 32 MiB, fetched with no redirect to a URL that isn't HTTPS.
+ * where `nonce` is the challenge in lowercase hex and `hosts` are the
+ * excluded hosts, each encoded as a query value and joined by commas, with
+ * `exclude` left out when there are none. The request carries the SDK
+ * identity headers that a direct fetch carries, and nothing that identifies
+ * the caller, such as the API key. A `2xx` response's body is the document
+ * and its `Tinfoil-Router-Host` header the router's host, with the bounds
+ * of a direct fetch: 30 seconds, 32 MiB, and no redirect to a URL that
+ * isn't HTTPS. The host must be the router's one spelling, as
+ * {@link RouterAttestationFetcher} describes. Any failure, including an
+ * error status or a missing, repeated or invalid host, is a
+ * {@link NetworkError}, except that the caller's
+ * cancellation rejects with the signal's reason. The relay isn't trusted to
+ * make a router pass verification; see {@link RouterAttestationFetcher} for
+ * what it is trusted with.
+ *
+ * The header is read through the standard `Headers` API, so in a browser a
+ * relay on another origin than the page must expose it with
+ * `Access-Control-Expose-Headers: Tinfoil-Router-Host`, as Tinfoil's
+ * endpoint does; without it, every fetch fails and discovery falls back.
  * `url` follows the rules of {@link attestationRelay}, checked here.
  */
-export function routerListRelay(url: string, options?: RelayOptions): RouterListFetcher {
-  const base = relayBase(url, "router list relay URL");
+export function routerAttestationRelay(url: string, options?: RelayOptions): RouterAttestationFetcher {
+  const base = relayBase(url, "router attestation relay URL");
   const fetchImpl = fetchOf(options);
-  const target = `${base.replace(/\/$/, "")}${ROUTER_LIST_PATH}`;
-  return ({ signal }) => fetchRouterListFrom(target, fetchImpl, signal);
+  return (nonce, exclude, { signal }) => fetchRouterAttestationFrom(base, nonce, exclude, fetchImpl, signal);
 }

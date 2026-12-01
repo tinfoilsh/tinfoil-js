@@ -12,6 +12,7 @@ import { createEnclaveHTTPClient, EnclaveHTTPClient, resolveTransport, type Encl
 import { ConfigurationError } from "../src/errors.js";
 import { resetProcessUserCacheSecretForTests, resolveUserCacheSecret } from "../src/internal/cachesecret.js";
 import { PLATFORM } from "../src/internal/platform.js";
+import { isRouterHost } from "../src/internal/router.js";
 import { isCertificateError } from "../src/internal/transport/pin-errors.js";
 import { tlsMode } from "../src/internal/transport/tls.js";
 import { WS_PLATFORM } from "../src/internal/transport/ws.js";
@@ -19,7 +20,7 @@ import { checkWebSocketCapability } from "../src/internal/websocket.js";
 import { createGatewayHTTPClient, GatewayHTTPClient } from "../src/gateway-client.js";
 import { createTinfoilClient, OpenAIClient } from "../src/openai-client.js";
 import type { Fetch } from "../src/options.js";
-import { RouterHTTPClient, type RouterClientSeams } from "../src/router-client.js";
+import { createRouterHTTPClient, RouterHTTPClient, type RouterClientSeams } from "../src/router-client.js";
 import * as browserEntry from "../src/index.browser.js";
 import * as openaiEntry from "../src/openai.js";
 import { createRealtimeWebSocket } from "../src/realtime.js";
@@ -62,7 +63,7 @@ function seams(): EnclaveClientSeams & RouterClientSeams {
     documentFetch,
     sleep: async () => {},
     ehbp: { fetch: fetchOf(peer) },
-    routersFetch: async () => new Response(JSON.stringify([ENCLAVE])),
+    routerFetch: async () => new Response(new Uint8Array([1]), { headers: { "Tinfoil-Router-Host": ENCLAVE } }),
   };
 }
 
@@ -241,7 +242,7 @@ describe("OpenAI clients in a browser", () => {
     const before = peer.seen.length;
     // The recommended client checks its OpenAI options before it discovers a router.
     for (const options of [{ apiKey: "k" }, { apiKey: "k", dangerouslyAllowBrowser: true }]) {
-      const failure = createTinfoilClient(options, { ...seams(), routersFetch: counting, documentFetch: counting }, {});
+      const failure = createTinfoilClient(options, { ...seams(), routerFetch: counting, documentFetch: counting }, {});
       await expect(failure).rejects.toBeInstanceOf(ConfigurationError);
       await expect(failure).rejects.toThrow(/belongs on a server; in a browser, give a bearerToken/);
     }
@@ -285,6 +286,50 @@ describe("OpenAI clients in a browser", () => {
     const body = JSON.parse(new TextDecoder().decode(peer.seen[peer.seen.length - 1]!.body));
     expect(body.user_cache_secret).toBe(resolveUserCacheSecret(undefined));
     expect(body.model).toBe("test");
+  });
+});
+
+describe("RouterHTTPClient in a browser", () => {
+  it("discovers a router through the browser entry's relay helper, reading its host from the response header through the Headers API", async () => {
+    const relayed: string[] = [];
+    const relayFetch: Fetch = async (input) => {
+      relayed.push(String(input));
+      return new Response(new Uint8Array([1]), { headers: { "Tinfoil-Router-Host": ENCLAVE } });
+    };
+    const documents = { count: 0 };
+    const client = await createRouterHTTPClient(
+      { fetchRouterAttestation: browserEntry.routerAttestationRelay("https://app.example/tinfoil", { fetch: relayFetch }) },
+      { ...seams(), routerFetch: undefined, documentFetch: async () => (documents.count++, new Response(new Uint8Array([1]))), verifier: verifier(peer.publicKeyHex) },
+    );
+    expect(client.enclave).toBe(ENCLAVE);
+    expect(relayed).toHaveLength(1);
+    expect(relayed[0]).toMatch(/^https:\/\/app\.example\/tinfoil\/router-attestation\?nonce=[0-9a-f]{64}$/);
+    // The candidate's document came with it.
+    expect(documents.count).toBe(0);
+    const res = await client.fetch(`https://${ENCLAVE}/v1/chat/completions`, { method: "POST", body: '{"model":"test"}', headers: { "content-type": "application/json" } });
+    expect(((await res.json()) as { choices: { message: { content: string } }[] }).choices[0]!.message.content).toBe("sealed");
+    await client.close();
+  });
+
+  it("accepts only the canonical spelling of a bracketed IPv6 router host, as the URL parser here serializes it", () => {
+    for (const host of ["[2001:db8::1]", "[2001:DB8::1]:8443", "[::1]"]) expect(isRouterHost(host), host).toBe(true);
+    for (const host of ["[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]", "[fe80::1%25en0]", "[192.0.2.1]", "[::1]:0", "[::1]:443", "[::ffff:192.0.2.1]", "[::ffff:c000:201]"]) expect(isRouterHost(host), host).toBe(false);
+  });
+
+  it("falls back when the relay's response doesn't expose the router's host to the page, or repeats it", async () => {
+    const responses: (() => Response)[] = [
+      () => new Response(new Uint8Array([1])),
+      () => new Response(new Uint8Array([1]), { headers: [["Tinfoil-Router-Host", ENCLAVE], ["Tinfoil-Router-Host", "other.example"]] }),
+      () => new Response(new Uint8Array([1]), { headers: [["Tinfoil-Router-Host", ENCLAVE], ["Tinfoil-Router-Host", ENCLAVE]] }),
+    ];
+    for (const respond of responses) {
+      const client = await createRouterHTTPClient(
+        { fetchRouterAttestation: browserEntry.routerAttestationRelay("https://app.example/tinfoil", { fetch: async () => respond() }) },
+        { ...seams(), routerFetch: undefined, verifier: verifier(peer.publicKeyHex) },
+      );
+      expect(client.enclave).toBe("inference.tinfoil.sh");
+      await client.close();
+    }
   });
 });
 

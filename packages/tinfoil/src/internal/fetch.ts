@@ -19,10 +19,19 @@ const MAX_REDIRECTS = 10;
  * fetched with `nonce`: from the host itself.
  */
 export function attestationURL(host: string, nonce: Uint8Array): string {
+  checkTarget(host, nonce);
+  return `https://${host}${ATTESTATION_ENDPOINT}?nonce=${toHex(nonce)}`;
+}
+
+/**
+ * Checks that `host` is a host with an optional port and that `nonce` is a
+ * challenge, as every attestation document is fetched and verified for; a
+ * bad one is a {@link ConfigurationError}.
+ */
+export function checkTarget(host: string, nonce: Uint8Array): void {
   if (host === "") throw new ConfigurationError("enclave host is required");
   if (nonce.length !== NONCE_SIZE) throw new ConfigurationError(`nonce must be ${NONCE_SIZE} bytes, got ${nonce.length}`);
   if (!isAuthority(host)) throw new ConfigurationError(`invalid host ${JSON.stringify(host)}: want a host with an optional port`);
-  return `https://${host}${ATTESTATION_ENDPOINT}?nonce=${toHex(nonce)}`;
 }
 
 /**
@@ -62,7 +71,7 @@ async function fetchDocumentAt(target: string, fetchImpl: Fetch, signal: AbortSi
  * everything else that fails is a {@link NetworkError}.
  */
 export async function fetchRelayedDocument(relayURL: string, host: string, nonce: Uint8Array, fetchImpl: Fetch, signal?: AbortSignal): Promise<Uint8Array> {
-  attestationURL(host, nonce);
+  checkTarget(host, nonce);
   const target = `${relayURL.replace(/\/$/, "")}${ATTESTATION_ENDPOINT}?nonce=${toHex(nonce)}&enclave=${encodeURIComponent(host)}`;
   return fetchDocumentAt(target, fetchImpl, signal);
 }

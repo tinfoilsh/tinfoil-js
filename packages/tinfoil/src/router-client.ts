@@ -1,8 +1,14 @@
 /**
  * An HTTP client whose requests reach only the attested router it discovered:
- * the first router from Tinfoil's router list that passes verification, and
- * otherwise inference.tinfoil.sh. Discovery runs again each time a client is
- * created and tries routers for at most 30 seconds before falling back.
+ * the first candidate router that passes verification, and otherwise
+ * inference.tinfoil.sh. Candidates come from Tinfoil's router endpoint, or
+ * from the `fetchRouterAttestation` option, each together with its
+ * attestation document for a fresh nonce; a candidate that fails
+ * verification is excluded from the next fetch. A fetch that fails ends
+ * discovery with the fallback, as do 30 seconds of discovery. Discovery runs
+ * again each time a client is created; the client verifies its router again
+ * by itself, without discovery, when the verification expires or is
+ * rejected.
  */
 import type { VerificationReport } from "@tinfoilsh/verifier";
 import { attestedFetch, buildVerifier, checkFetcher, modeFor, resolveTransport, type EnclaveClientSeams } from "./enclave-client.js";
@@ -15,11 +21,9 @@ import type { KeyedTransport } from "./internal/transport/transport.js";
 import { registerWebSocketAccess } from "./internal/websocket.js";
 import type { CallOptions, Fetch, RouterOptions, VerificationAttempt } from "./options.js";
 
-/** @internal Seams for tests: the enclave client's, and the fetch that retrieves the router list. */
+/** @internal Seams for tests: the enclave client's, and the fetch for Tinfoil's router endpoint. */
 export interface RouterClientSeams extends EnclaveClientSeams {
-  readonly routersFetch?: Fetch;
-  /** Reorders the router list; undefined shuffles it uniformly. */
-  readonly shuffle?: <T>(items: readonly T[]) => T[];
+  readonly routerFetch?: Fetch;
   /** Resolves the cache secret when the option is empty. */
   readonly resolveSecret?: (explicit: string | undefined) => string;
 }
@@ -34,7 +38,7 @@ let construct: (transport: KeyedTransport, baseURL: string, fetchImpl: Fetch) =>
 export async function createRouterHTTPClient(options: RouterOptions, seams: RouterClientSeams): Promise<RouterHTTPClient> {
   const resolved = resolveTransport(options.transport, seams.globals);
   checkFetcher("fetchAttestation", options.fetchAttestation);
-  checkFetcher("fetchRouterList", options.fetchRouterList);
+  checkFetcher("fetchRouterAttestation", options.fetchRouterAttestation);
   // Resolved before discovery, so a failure to generate it leaves nothing open.
   const secret = (seams.resolveSecret ?? resolveUserCacheSecret)(options.userCacheSecret);
   const verifier = await buildVerifier(undefined, options.policy, seams);
@@ -45,9 +49,8 @@ export async function createRouterHTTPClient(options: RouterOptions, seams: Rout
     mode: modeFor(resolved, seams),
     signal: options.signal,
     fetchAttestation: options.fetchAttestation,
-    fetchRouterList: options.fetchRouterList,
-    routersFetch: seams.routersFetch,
-    shuffle: seams.shuffle,
+    fetchRouterAttestation: options.fetchRouterAttestation,
+    routerFetch: seams.routerFetch,
     documentFetch: seams.documentFetch,
     clock: seams.clock,
     nonce: seams.nonce,
@@ -109,7 +112,9 @@ export class RouterHTTPClient {
 
   /**
    * A client for the discovered router. Options are checked before any
-   * network I/O; the router is verified before the client is returned. When
+   * network I/O; the router is verified before the client is returned.
+   * When the signal aborts, the promise rejects with its reason rather than
+   * fall back. When
    * the user cache secret option is empty, the client uses the secret that is
    * generated once for the current runtime: the process, or the page in a
    * browser. When that secret can't be generated, because

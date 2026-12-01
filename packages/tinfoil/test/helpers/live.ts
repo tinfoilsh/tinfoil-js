@@ -8,6 +8,7 @@
  * and on the text only when the model finished its answer.
  */
 import type OpenAI from "openai";
+import type { AttestationFetcher } from "../../src/options.js";
 import type { Trust } from "../../src/trust.js";
 
 export const LIVE_HOST = "inference.tinfoil.sh";
@@ -19,6 +20,23 @@ export const LIVE_MODEL = "gpt-oss-120b";
 export const TERMINAL_FINISH_REASONS: readonly string[] = ["stop", "length"];
 /** The lowercase hex of a SHA-256 fingerprint, the form an attested TLS key takes. */
 export const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * An attestation fetcher that fetches each document directly from the
+ * enclave, as a client does without one, recording each host that it is
+ * asked for. On the router route it is asked only for the fallback and for
+ * later verifications, so a client that it was never asked for during
+ * creation chose a router that discovery fetched together with its document.
+ */
+export function recordingDirectAttestation(hosts: string[]): AttestationFetcher {
+  return async (host, nonce, { signal }) => {
+    hosts.push(host);
+    const hex = Array.from(nonce, (b) => b.toString(16).padStart(2, "0")).join("");
+    const response = await fetch(`https://${host}/.well-known/tinfoil-attestation?nonce=${hex}`, { signal });
+    if (!response.ok) throw new Error(`attestation of ${host}: ${response.status}`);
+    return new Uint8Array(await response.arrayBuffer());
+  };
+}
 
 interface ReplyMessage {
   readonly role?: string;

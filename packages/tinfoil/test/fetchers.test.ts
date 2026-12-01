@@ -1,14 +1,14 @@
 /**
- * The attestation and router-list fetchers: the relay protocol's URLs,
- * headers, parsing and URL checks, and the clients' use of a caller's
- * fetchers for every verification and for discovery, with their errors in
- * the client's categories.
+ * The attestation and router attestation fetchers: the relay protocol's
+ * URLs, headers, responses and URL checks, and the clients' use of a
+ * caller's fetchers for every verification and for discovery, with their
+ * errors in the client's categories.
  */
 import { describe, expect, it } from "vitest";
 import { createEnclaveHTTPClient } from "../src/enclave-client.js";
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
-import { attestationRelay, routerListRelay } from "../src/fetchers.js";
-import type { AttestationFetcher, Fetch, RouterListFetcher } from "../src/options.js";
+import { attestationRelay, routerAttestationRelay } from "../src/fetchers.js";
+import type { AttestationFetcher, Fetch, RouterAttestationFetcher } from "../src/options.js";
 import { createRouterHTTPClient } from "../src/router-client.js";
 import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type Verifier } from "../../verifier/src/index.js";
 import { verifiedReport } from "./helpers/report.js";
@@ -110,30 +110,68 @@ describe("attestationRelay", () => {
       7 as unknown as string,
     ]) {
       expect(() => attestationRelay(url), String(url)).toThrow(ConfigurationError);
-      expect(() => routerListRelay(url), String(url)).toThrow(ConfigurationError);
+      expect(() => routerAttestationRelay(url), String(url)).toThrow(ConfigurationError);
     }
     expect(() => attestationRelay("http://127.0.0.1:8080/tinfoil")).not.toThrow();
-    expect(() => routerListRelay("http://[::1]:8080/tinfoil")).not.toThrow();
+    expect(() => routerAttestationRelay("http://[::1]:8080/tinfoil")).not.toThrow();
+    expect(() => routerAttestationRelay("http://localhost:8080/tinfoil")).not.toThrow();
   });
 });
 
-describe("routerListRelay", () => {
+describe("routerAttestationRelay", () => {
+  const signal = new AbortController().signal;
+  /** A relay response that names `host`. */
+  const named = (host = "router.example") => new Response("good", { headers: { "Tinfoil-Router-Host": host } });
+
   it.each([
-    ["https://app.example/tinfoil", "https://app.example/tinfoil/routers"],
-    ["https://app.example/tinfoil/", "https://app.example/tinfoil/routers"],
-    ["https://app.example", "https://app.example/routers"],
-  ])("fetches the list from under %s", async (url, want) => {
-    const net = recording(() => new Response(JSON.stringify(["router.example"])));
-    expect(await routerListRelay(url, { fetch: net.fetch })({ signal: new AbortController().signal })).toEqual(["router.example"]);
-    expect(net.seen[0]!.url).toBe(want);
+    ["https://app.example/tinfoil", "https://app.example/tinfoil/router-attestation"],
+    ["https://app.example/tinfoil/", "https://app.example/tinfoil/router-attestation"],
+    ["https://app.example", "https://app.example/router-attestation"],
+    ["http://localhost:8080/tinfoil", "http://localhost:8080/tinfoil/router-attestation"],
+  ])("fetches candidates from under %s, sending only the nonce when nothing is excluded", async (url, want) => {
+    const net = recording(() => named());
+    const fetched = await routerAttestationRelay(url, { fetch: net.fetch })(NONCE, [], { signal });
+    expect(fetched).toEqual({ host: "router.example", document: new TextEncoder().encode("good") });
+    expect(net.seen[0]!.url).toBe(`${want}?nonce=${NONCE_HEX}`);
   });
 
-  it("parses the response as Tinfoil's list is parsed", async () => {
-    const signal = new AbortController().signal;
-    for (const body of ['{"routers":[]}', "[1,2]", "not json"]) {
-      const net = recording(() => new Response(body));
-      await expect(routerListRelay("https://app.example", { fetch: net.fetch })({ signal })).rejects.toBeInstanceOf(NetworkError);
+  it("sends the excluded hosts, each encoded and joined by commas, with the SDK identity headers and nothing that identifies the caller", async () => {
+    const net = recording(() => named("c.example"));
+    await routerAttestationRelay("https://app.example/tinfoil", { fetch: net.fetch })(NONCE, ["a.example", "b.example:8443"], { signal });
+    const request = net.seen[0]!;
+    expect(request.url).toBe(`https://app.example/tinfoil/router-attestation?nonce=${NONCE_HEX}&exclude=a.example,b.example%3A8443`);
+    expect(request.method).toBe("GET");
+    expect(request.headers.get("tinfoil-sdk")).toBeTruthy();
+    expect(request.headers.get("tinfoil-sdk-version")).toBeTruthy();
+    expect(request.headers.has("authorization")).toBe(false);
+    expect(request.headers.has("cookie")).toBe(false);
+  });
+
+  it("reports an error status, a body over the size limit, a missing or invalid host, an unreachable relay and a redirect to plaintext as a network error", async () => {
+    const failing = [
+      recording(() => new Response("no router left", { status: 503 })).fetch,
+      recording(() => new Response(new Uint8Array((32 << 20) + 1), { headers: { "Tinfoil-Router-Host": "router.example" } })).fetch,
+      recording(() => new Response("good")).fetch,
+      recording(() => named("https://router.example/")).fetch,
+      (async () => {
+        throw new TypeError("fetch failed");
+      }) as Fetch,
+      recording(() => new Response(null, { status: 302, headers: { location: "http://app.example/router-attestation" } })).fetch,
+    ];
+    for (const fetch of failing) {
+      const err = await routerAttestationRelay("https://app.example", { fetch })(NONCE, [], { signal }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect((err as Error).cause).toBeDefined();
     }
+  });
+
+  it("rejects with the caller's cancellation when the caller calls it directly and cancels", async () => {
+    const controller = new AbortController();
+    const reason = new Error("gave up");
+    const hanging: Fetch = (_input, init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+    const pending = routerAttestationRelay("https://app.example", { fetch: hanging })(NONCE, [], { signal: controller.signal });
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
   });
 });
 
@@ -212,89 +250,121 @@ describe("an enclave client with fetchAttestation", () => {
 
   it("refuses a fetcher that isn't a function before any network I/O", async () => {
     await expect(createEnclaveHTTPClient("enclave.example", { kind: "repoPin", repo: "o/r" }, { fetchAttestation: "https://app.example" as never }, { documentFetch: forbidden })).rejects.toBeInstanceOf(ConfigurationError);
-    await expect(createRouterHTTPClient({ fetchRouterList: "https://app.example" as never }, { documentFetch: forbidden, routersFetch: forbidden })).rejects.toBeInstanceOf(ConfigurationError);
+    await expect(createRouterHTTPClient({ fetchRouterAttestation: "https://app.example" as never }, { documentFetch: forbidden, routerFetch: forbidden })).rejects.toBeInstanceOf(ConfigurationError);
   });
 });
 
-describe("a router client with fetchAttestation and fetchRouterList", () => {
-  it("uses the caller's list and fetcher for each candidate and the fallback, fetching nothing directly", async () => {
-    const hosts: string[] = [];
-    const fetchAttestation: AttestationFetcher = async (host) => {
-      hosts.push(host);
-      return new TextEncoder().encode(host.startsWith("bad") ? "bad" : "good");
+describe("a router client with fetchAttestation and fetchRouterAttestation", () => {
+  /** A router fetcher that proposes `hosts` in turn, each with a document that {@link verifier} accepts unless the host starts with "bad", and then fails. */
+  function proposing(hosts: string[]) {
+    const calls: { nonce: Uint8Array; exclude: readonly string[] }[] = [];
+    const fetch: RouterAttestationFetcher = async (nonce, exclude) => {
+      calls.push({ nonce, exclude });
+      const host = hosts[calls.length - 1];
+      if (host === undefined) throw new Error("no router left");
+      return { host, document: new TextEncoder().encode(host.startsWith("bad") ? "bad" : "good") };
     };
-    const list = Object.freeze(["bad-a.example", "bad-b.example"]);
-    const fetchRouterList: RouterListFetcher = async () => list;
-    const client = await createRouterHTTPClient({ transport: { kind: "tls" }, fetchAttestation, fetchRouterList }, { documentFetch: forbidden, routersFetch: forbidden, verifier: verifier() });
-    // Both candidates fail, in either order, and the fallback is verified through the fetcher too.
-    expect([...hosts].sort()).toEqual(["bad-a.example", "bad-b.example", "inference.tinfoil.sh"]);
-    expect(hosts[2]).toBe("inference.tinfoil.sh");
+    return { calls, fetch };
+  }
+
+  it("obtains candidates only through the caller's fetcher, and the fallback's document only through fetchAttestation, fetching nothing directly", async () => {
+    const hosts: string[] = [];
+    const fetchAttestation: AttestationFetcher = async (host) => (hosts.push(host), new TextEncoder().encode("good"));
+    const routers = proposing(["bad-a.example", "bad-b.example:8443"]);
+    const client = await createRouterHTTPClient({ transport: { kind: "tls" }, fetchAttestation, fetchRouterAttestation: routers.fetch }, { documentFetch: forbidden, routerFetch: forbidden, verifier: verifier() });
     expect(client.enclave).toBe("inference.tinfoil.sh");
-    // The caller's list is untouched: it is frozen, so a shuffle in place would have thrown.
-    expect(list).toEqual(["bad-a.example", "bad-b.example"]);
+    // Each rejected candidate is excluded from the next call, which has a fresh nonce.
+    expect(routers.calls.map((c) => c.exclude)).toEqual([[], ["bad-a.example"], ["bad-a.example", "bad-b.example:8443"]]);
+    expect(new Set(routers.calls.map((c) => c.nonce.join())).size).toBe(3);
+    expect(hosts).toEqual(["inference.tinfoil.sh"]);
     await client.close();
   });
 
-  it("takes a failing or malformed list as empty and falls back, without fetching Tinfoil's list", async () => {
-    for (const fetchRouterList of [
-      (async () => {
+  it("verifies the chosen router again through fetchAttestation, never through the router fetcher", async () => {
+    const hosts: string[] = [];
+    const fetchAttestation: AttestationFetcher = async (host) => (hosts.push(host), new TextEncoder().encode("good"));
+    const routers = proposing(["router.example"]);
+    const client = await createRouterHTTPClient({ transport: { kind: "tls" }, fetchAttestation, fetchRouterAttestation: routers.fetch }, { documentFetch: forbidden, routerFetch: forbidden, verifier: verifier() });
+    expect(client.enclave).toBe("router.example");
+    expect(hosts).toEqual([]);
+    await client.reverify();
+    expect(hosts).toEqual(["router.example"]);
+    expect(routers.calls).toHaveLength(1);
+    await client.close();
+  });
+
+  it("falls back after a fetcher's error, or a host that it was asked to exclude, without contacting Tinfoil's endpoint", async () => {
+    const failing: RouterAttestationFetcher[] = [
+      async () => {
+        throw new ConfigurationError("even an SDK error is a failed fetch");
+      },
+      async () => {
         throw new Error("relay down");
-      }) as RouterListFetcher,
-      (async () => "router.example") as unknown as RouterListFetcher,
-      (async () => [1, 2]) as unknown as RouterListFetcher,
-    ]) {
+      },
+      // The second call names the host that the first returned and that discovery excluded.
+      proposing(["bad.example", "BAD.example"]).fetch,
+    ];
+    for (const fetchRouterAttestation of failing) {
       const hosts: string[] = [];
       const client = await createRouterHTTPClient(
-        { transport: { kind: "tls" }, fetchRouterList, fetchAttestation: async (host) => (hosts.push(host), new TextEncoder().encode("good")) },
-        { documentFetch: forbidden, routersFetch: forbidden, verifier: verifier() },
+        { transport: { kind: "tls" }, fetchRouterAttestation, fetchAttestation: async (host) => (hosts.push(host), new TextEncoder().encode("good")) },
+        { documentFetch: forbidden, routerFetch: forbidden, verifier: verifier() },
       );
+      expect(client.enclave).toBe("inference.tinfoil.sh");
       expect(hosts).toEqual(["inference.tinfoil.sh"]);
       await client.close();
     }
   });
 
-  it("shuffles a copy of the list, so that clients spread across routers", async () => {
-    const list = Array.from({ length: 8 }, (_, i) => `r${i}.example`);
-    const firsts = new Set<string>();
-    for (let i = 0; i < 40; i++) {
-      const hosts: string[] = [];
-      const client = await createRouterHTTPClient(
-        { transport: { kind: "tls" }, fetchRouterList: async () => list, fetchAttestation: async (host) => (hosts.push(host), new TextEncoder().encode("good")) },
-        { documentFetch: forbidden, routersFetch: forbidden, verifier: verifier() },
-      );
-      firsts.add(hosts[0]!);
-      await client.close();
-    }
-    expect(firsts.size).toBeGreaterThan(1);
-    expect(list).toEqual(Array.from({ length: 8 }, (_, i) => `r${i}.example`));
-  });
-
-  it("passes the caller's cancellation through while the list is fetched, without falling back", async () => {
+  it("passes the caller's cancellation through while the fetcher runs, without falling back", async () => {
     const controller = new AbortController();
     const reason = new Error("gave up");
     let attested = 0;
     const pending = createRouterHTTPClient(
-      { transport: { kind: "tls" }, signal: controller.signal, fetchRouterList: () => new Promise<readonly string[]>(() => {}), fetchAttestation: async () => (attested++, new TextEncoder().encode("good")) },
-      { documentFetch: forbidden, routersFetch: forbidden, verifier: verifier() },
+      { transport: { kind: "tls" }, signal: controller.signal, fetchRouterAttestation: () => new Promise(() => {}), fetchAttestation: async () => (attested++, new TextEncoder().encode("good")) },
+      { documentFetch: forbidden, routerFetch: forbidden, verifier: verifier() },
     );
     controller.abort(reason);
     await expect(pending).rejects.toBe(reason);
     expect(attested).toBe(0);
   });
 
-  it("relays both through helpers on one origin, with discovery still running", async () => {
-    const net = recording((url) => (url.endsWith("/routers") ? new Response(JSON.stringify(["router.example"])) : new Response("good")));
+  it("passes the caller's cancellation through while a relay fetch runs, without falling back", async () => {
+    const controller = new AbortController();
+    const reason = new Error("gave up");
+    let started!: () => void;
+    const fetching = new Promise<void>((resolve) => (started = resolve));
+    const hanging: Fetch = (_input, init) =>
+      new Promise((_, reject) => {
+        started();
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+      });
+    const pending = createRouterHTTPClient(
+      { transport: { kind: "tls" }, signal: controller.signal, fetchRouterAttestation: routerAttestationRelay("https://app.example", { fetch: hanging }) },
+      { documentFetch: forbidden, routerFetch: forbidden, verifier: verifier() },
+    );
+    await fetching;
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+  });
+
+  it("relays both through helpers on one origin with an EHBP proxy, with discovery still running", async () => {
+    const net = recording((url) => (new URL(url).pathname.endsWith("/router-attestation") ? new Response("good", { headers: { "Tinfoil-Router-Host": "router.example" } }) : new Response("good")));
     const client = await createRouterHTTPClient(
       {
         transport: { kind: "ehbp", proxyURL: "https://app.example/proxy" },
         fetchAttestation: attestationRelay("https://app.example/tinfoil", { fetch: net.fetch }),
-        fetchRouterList: routerListRelay("https://app.example/tinfoil", { fetch: net.fetch }),
+        fetchRouterAttestation: routerAttestationRelay("https://app.example/tinfoil", { fetch: net.fetch }),
       },
-      { documentFetch: forbidden, routersFetch: forbidden, verifier: verifierWithHPKE() },
+      { documentFetch: forbidden, routerFetch: forbidden, verifier: verifierWithHPKE() },
     );
-    expect(net.seen.map((r) => new URL(r.url).pathname)).toEqual(["/tinfoil/routers", "/tinfoil/.well-known/tinfoil-attestation"]);
     expect(client.enclave).toBe("router.example");
     expect(client.baseURL).toBe("https://app.example/proxy/");
+    // The candidate's document came with it, so it isn't fetched again until the client verifies again.
+    expect(net.seen.map((r) => new URL(r.url).pathname)).toEqual(["/tinfoil/router-attestation"]);
+    await client.reverify();
+    expect(net.seen.map((r) => new URL(r.url).pathname)).toEqual(["/tinfoil/router-attestation", "/tinfoil/.well-known/tinfoil-attestation"]);
+    expect(new URL(net.seen[1]!.url).searchParams.get("enclave")).toBe("router.example");
     await client.close();
   });
 });

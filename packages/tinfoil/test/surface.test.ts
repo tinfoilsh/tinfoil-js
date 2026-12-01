@@ -31,7 +31,7 @@ const EXPORTS = [
   "pinnedWebSocketOptions",
   // fetchers
   "attestationRelay",
-  "routerListRelay",
+  "routerAttestationRelay",
   // errors
   "TinfoilError",
   "ConfigurationError",
@@ -102,7 +102,8 @@ const OPENAI_CLIENT_MEMBERS = { httpClient: "property", withOptions: "method" } 
 type TypeExports = [
   surface.Fetch,
   surface.AttestationFetcher,
-  surface.RouterListFetcher,
+  surface.RouterAttestation,
+  surface.RouterAttestationFetcher,
   surface.RelayOptions,
   surface.Transport,
   surface.TLS,
@@ -437,7 +438,7 @@ describe("public surface", () => {
 
   it("refuses the OpenAI options that would choose another transport before any network I/O", async () => {
     const fetches = countingFetch();
-    const router = { routersFetch: fetches.fetch, documentFetch: fetches.fetch };
+    const router = { routerFetch: fetches.fetch, documentFetch: fetches.fetch };
     for (const [key, value] of Object.entries(FORBIDDEN_TRANSPORT_OPTIONS)) {
       const failure = createTinfoilClient({ apiKey: "k", [key]: value } as openaiEntry.OpenAIClientOptions, router);
       await expect(failure, key).rejects.toBeInstanceOf(surface.ConfigurationError);
@@ -455,7 +456,7 @@ describe("public surface", () => {
 
   it("fetches nothing before rejecting router client options", async () => {
     const fetches = countingFetch();
-    const seams = { routersFetch: fetches.fetch, documentFetch: fetches.fetch };
+    const seams = { routerFetch: fetches.fetch, documentFetch: fetches.fetch };
     await expect(createRouterHTTPClient({ transport: { kind: "ehbp", proxyURL: "https://proxy.example/#" } }, seams)).rejects.toBeInstanceOf(surface.ConfigurationError);
     await expect(createRouterHTTPClient({ transport: { kind: "ehbp", proxyURL: "http://proxy.example/" } }, seams)).rejects.toBeInstanceOf(surface.ConfigurationError);
     await expect(createRouterHTTPClient({ transport: { kind: "quic" } as never }, seams)).rejects.toBeInstanceOf(surface.ConfigurationError);

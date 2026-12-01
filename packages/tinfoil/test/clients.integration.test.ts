@@ -12,8 +12,10 @@ import { EnclaveHTTPClient } from "../src/enclave-client.js";
 import { fetchCatalog, GatewayHTTPClient } from "../src/gateway-client.js";
 import { createClient } from "../src/openai-client.js";
 import { RouterHTTPClient } from "../src/router-client.js";
+import { NetworkError } from "../src/errors.js";
+import { routerAttestationRelay } from "../src/fetchers.js";
 import type { Catalog, ModelPin, Transport } from "../src/options.js";
-import { completeChat, LIVE_HOST as HOST, LIVE_PIN as PIN, SHA256_HEX, streamChat } from "./helpers/live.js";
+import { completeChat, LIVE_HOST as HOST, LIVE_PIN as PIN, recordingDirectAttestation, SHA256_HEX, streamChat } from "./helpers/live.js";
 import { openAIOver } from "./helpers/openai.js";
 import { lastFacts } from "./helpers/report.js";
 
@@ -35,6 +37,40 @@ describe.each<Transport["kind"]>(["tls", "ehbp"])("EnclaveHTTPClient against %s 
       await streamChat(ai);
     },
     180_000,
+  );
+});
+
+describe("router discovery on Tinfoil's live router endpoint", () => {
+  it.skipIf(!RUN_INTEGRATION)(
+    "fetches a candidate router together with its document, and chooses it without fetching that document again",
+    async () => {
+      const fetched: string[] = [];
+      await using router = await RouterHTTPClient.create({ fetchAttestation: recordingDirectAttestation(fetched) });
+      expect(fetched).toEqual([]);
+      expect(router.currentVerification()?.metadata.host).toBe(router.enclave);
+      expect(lastFacts(router)?.tlsPublicKeyFP).toMatch(SHA256_HEX);
+      await router.reverify();
+      expect(fetched).toEqual([router.enclave]);
+    },
+    180_000,
+  );
+
+  it.skipIf(!RUN_INTEGRATION)(
+    "serves a router's host and document to the relay helper, and excludes a host that it was asked to",
+    async () => {
+      const relay = routerAttestationRelay("https://atc.tinfoil.sh");
+      const nonce = crypto.getRandomValues(new Uint8Array(32));
+      const first = await relay(nonce, [], { signal: AbortSignal.timeout(30_000) });
+      expect(first.host).toMatch(/\.tinfoil\.sh$/);
+      expect(first.document.length).toBeGreaterThan(0);
+      // Either another router, or none left, which is a network error.
+      const again = await relay(crypto.getRandomValues(new Uint8Array(32)), [first.host], { signal: AbortSignal.timeout(30_000) }).then(
+        (fetched) => fetched.host.toLowerCase(),
+        (err: unknown) => (err instanceof NetworkError ? undefined : Promise.reject(err)),
+      );
+      expect(again).not.toBe(first.host.toLowerCase());
+    },
+    60_000,
   );
 });
 

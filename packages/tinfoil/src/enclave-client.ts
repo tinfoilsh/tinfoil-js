@@ -102,7 +102,7 @@ export function attestedFetch(transport: KeyedTransport, host: string, proxyURL:
 
 /** @internal Refuses a fetcher option that untyped code set to something other than a function. */
 export function checkFetcher(name: string, fetcher: unknown): void {
-  if (fetcher !== undefined && typeof fetcher !== "function") throw new ConfigurationError(`the ${name} option must be a function, such as one that ${name === "fetchRouterList" ? "routerListRelay" : "attestationRelay"} returns`);
+  if (fetcher !== undefined && typeof fetcher !== "function") throw new ConfigurationError(`the ${name} option must be a function, such as one that ${name === "fetchRouterAttestation" ? "routerAttestationRelay" : "attestationRelay"} returns`);
 }
 
 /** @internal The option checks that need no network I/O, so a misconfigured client fails before anything is fetched. */

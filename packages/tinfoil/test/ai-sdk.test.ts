@@ -51,15 +51,26 @@ function verifier(keys: { tls?: string; hpke?: string }): Verifier {
   } as unknown as Verifier;
 }
 
-/** Seams that discover `routers`, count document fetches, and resolve the cache secret without touching the environment. */
+/**
+ * Seams that discover `routers` from a mocked router endpoint, count the
+ * documents obtained, whether they came with a candidate or were fetched
+ * directly, and resolve the cache secret without touching the environment.
+ */
 function seams(routers: string[]): TinfoilProviderSeams & { documentFetches: number } {
   const state = { documentFetches: 0 };
   const documentFetch: Fetch = async () => {
     state.documentFetches++;
     return new Response(new Uint8Array([1]));
   };
+  const routerFetch: Fetch = async (input) => {
+    const excluded = new URL(String(input)).searchParams.get("exclude")?.split(",") ?? [];
+    const host = routers.find((h) => !excluded.includes(h));
+    if (host === undefined) return new Response("no router left", { status: 503 });
+    state.documentFetches++;
+    return new Response(new Uint8Array([1]), { headers: { "Tinfoil-Router-Host": host } });
+  };
   return Object.assign(state, {
-    routersFetch: (async () => new Response(JSON.stringify(routers))) as Fetch,
+    routerFetch,
     documentFetch,
     sleep: async () => {},
     tls: { ca: TEST_CERT },
@@ -122,6 +133,8 @@ describe("createTinfoil's option checks", () => {
       [{ transport: { kind: "ehbp", proxyURL: "http://proxy.example/" }, apiKey: "k" }, /HTTP is allowed only for localhost/],
       [{ transport: { kind: "quic" } as unknown as Transport, apiKey: "k" }, /transport must have kind/],
       [{ apiKey: "k", apiPath: "v1/" }, /invalid API path/],
+      [{ apiKey: "k", fetchRouterAttestation: "https://app.example" as never }, /fetchRouterAttestation option must be a function/],
+      [{ apiKey: "k", enclave: { host: "enclave.example", trust: { kind: "repoPin", repo: ROUTER_REPO } }, fetchRouterAttestation: (async () => ({ host: "", document: new Uint8Array() })) as never }, /an enclave client discovers no router/],
       [{ apiKey: "k", apiPath: "" }, /invalid API path: it is empty/],
       [{ apiKey: "k", enclave: null } as unknown as TinfoilProviderOptions, /enclave must be an object/],
       [{ apiKey: "k", enclave: { host: "enclave.example", trust: { kind: "repoPin", repo: ROUTER_REPO } }, userCacheSecret: "s" } as unknown as TinfoilProviderOptions, /userCacheSecret is the router's option/],
