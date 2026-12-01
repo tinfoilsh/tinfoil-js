@@ -149,7 +149,9 @@ const LABEL = /^[A-Za-z0-9-]{1,63}$/;
 /**
  * Whether `host` is a DNS name or IPv4 address (labels of ASCII letters,
  * digits and `-`, separated by single dots, each of at most 63 characters,
- * at most 253 characters in all), or a bracketed IPv6 address in its
+ * at most 253 characters in all; a name whose last label is all digits or
+ * begins with `0x` must be an IPv4 address in dotted-decimal form, four
+ * labels from 0 to 255 with no leading zero), or a bracketed IPv6 address in its
  * canonical RFC 5952 form, compared without regard to case and with no
  * zone, optionally followed by `:` and a port from 1 to 65535 with no
  * leading zero.
@@ -177,7 +179,14 @@ export function isRouterHost(host: string): boolean {
     if (!isPort(host.slice(colon + 1))) return false;
     name = host.slice(0, colon);
   }
-  return name.length <= 253 && name.split(".").every((label) => LABEL.test(label));
+  const labels = name.split(".");
+  if (name.length > 253 || !labels.every((label) => LABEL.test(label))) return false;
+  // A URL parser reads a name that ends in a number as an IPv4 address in
+  // one of several spellings (127.1, 0x7f.0.0.1), so such a name must be
+  // the dotted-decimal one.
+  const last = labels[labels.length - 1]!;
+  if (/^[0-9]+$/.test(last) || /^0x/i.test(last)) return labels.length === 4 && labels.every((label) => /^(0|[1-9][0-9]{0,2})$/.test(label) && Number(label) <= 255);
+  return true;
 }
 
 /** Whether `s` is a port from 1 to 65535 in decimal digits with no leading zero. */

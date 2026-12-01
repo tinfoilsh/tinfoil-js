@@ -384,7 +384,7 @@ describe("discoverRouter", () => {
 });
 
 describe("isRouterHost", () => {
-  it.each(["router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443", "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]"])("accepts %s", (host) => {
+  it.each(["router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443", "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]", "0.0.0.0", "255.255.255.255", "1x.example", "a.0b"])("accepts %s", (host) => {
     expect(isRouterHost(host)).toBe(true);
   });
 
@@ -418,6 +418,15 @@ describe("isRouterHost", () => {
     "a.example:65536",
     "a.example:+443",
     "a:b:c",
+    "127.1",
+    "127.000.0.1",
+    "256.0.0.1",
+    "1.2.3.4.5",
+    "0x7f.0.0.1",
+    "a.0x7f",
+    "a.0X7F",
+    "a.123",
+    "01.2.3.4",
     `${"a".repeat(64)}.example`,
     `${"a".repeat(63)}.`.repeat(4) + "a",
   ])("rejects %j, so that each router has one spelling", (host) => {

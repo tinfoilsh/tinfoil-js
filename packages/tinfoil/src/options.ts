@@ -121,7 +121,9 @@ export interface RouterAttestation {
  * the order that it rejected them. It resolves to the host of a router that
  * `exclude` doesn't name, and that router's document for `nonce`. The host
  * is the router's one spelling: a DNS name or IPv4 address (labels of ASCII
- * letters, digits and `-`, separated by single dots, with no trailing dot)
+ * letters, digits and `-`, separated by single dots, with no trailing dot;
+ * a name whose last label is all digits or begins with `0x` must be an IPv4
+ * address in dotted-decimal form, with no leading zero)
  * or a bracketed IPv6 address in its canonical RFC 5952 form with no zone,
  * optionally followed by `:` and a port from 1 to 65535 with no leading
  * zero. Discovery verifies the document against `nonce` as the
