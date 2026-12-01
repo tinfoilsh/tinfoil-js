@@ -76,8 +76,10 @@ export function attestationRelay(url: string, options?: RelayOptions): Attestati
  * the caller, such as the API key. A `2xx` response's body is the document
  * and its `Tinfoil-Router-Host` header the router's host, with the bounds
  * of a direct fetch: 30 seconds, 32 MiB, and no redirect to a URL that
- * isn't HTTPS. Any failure, including an error status or a missing,
- * repeated or invalid host, is a {@link NetworkError}, except that the caller's
+ * isn't HTTPS. The host must be the router's one spelling, as
+ * {@link RouterAttestationFetcher} describes. Any failure, including an
+ * error status or a missing, repeated or invalid host, is a
+ * {@link NetworkError}, except that the caller's
  * cancellation rejects with the signal's reason. The relay isn't trusted to
  * make a router pass verification; see {@link RouterAttestationFetcher} for
  * what it is trusted with.

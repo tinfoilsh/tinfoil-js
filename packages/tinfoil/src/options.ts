@@ -119,12 +119,16 @@ export interface RouterAttestation {
  * Discovery calls it with a fresh 32-byte challenge `nonce` for each
  * candidate, and with the hosts that it has rejected so far in `exclude`, in
  * the order that it rejected them. It resolves to the host of a router that
- * `exclude` doesn't name, with an optional port, and that router's document
- * for `nonce`. Discovery verifies the document against `nonce` as the
+ * `exclude` doesn't name, and that router's document for `nonce`. The host
+ * is the router's one spelling: a DNS name or IPv4 address (labels of ASCII
+ * letters, digits and `-`, separated by single dots, with no trailing dot)
+ * or a bracketed IPv6 address in its canonical RFC 5952 form with no zone,
+ * optionally followed by `:` and a port from 1 to 65535 with no leading
+ * zero. Discovery verifies the document against `nonce` as the
  * document of that host, so the fetcher only proposes a candidate: it can
  * make verification fail, but it can't make a router pass that wouldn't
  * pass otherwise. A router that fails verification is excluded from the
- * next call. A thrown error, a host that isn't valid, a host that was
+ * next call. A thrown error, a host in any other form, a host that was
  * excluded, or a document that isn't a `Uint8Array` of at most 32 MiB ends
  * discovery with the fallback, inference.tinfoil.sh, and isn't reported.
  * The fallback, and the chosen router whenever the client verifies it

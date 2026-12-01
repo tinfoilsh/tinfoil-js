@@ -12,6 +12,7 @@ import { createEnclaveHTTPClient, EnclaveHTTPClient, resolveTransport, type Encl
 import { ConfigurationError } from "../src/errors.js";
 import { resetProcessUserCacheSecretForTests, resolveUserCacheSecret } from "../src/internal/cachesecret.js";
 import { PLATFORM } from "../src/internal/platform.js";
+import { isRouterHost } from "../src/internal/router.js";
 import { isCertificateError } from "../src/internal/transport/pin-errors.js";
 import { tlsMode } from "../src/internal/transport/tls.js";
 import { WS_PLATFORM } from "../src/internal/transport/ws.js";
@@ -308,6 +309,11 @@ describe("RouterHTTPClient in a browser", () => {
     const res = await client.fetch(`https://${ENCLAVE}/v1/chat/completions`, { method: "POST", body: '{"model":"test"}', headers: { "content-type": "application/json" } });
     expect(((await res.json()) as { choices: { message: { content: string } }[] }).choices[0]!.message.content).toBe("sealed");
     await client.close();
+  });
+
+  it("accepts only the canonical spelling of a bracketed IPv6 router host, as the URL parser here serializes it", () => {
+    for (const host of ["[2001:db8::1]", "[2001:DB8::1]:443", "[::1]"]) expect(isRouterHost(host), host).toBe(true);
+    for (const host of ["[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]", "[fe80::1%25en0]", "[192.0.2.1]", "[::1]:0"]) expect(isRouterHost(host), host).toBe(false);
   });
 
   it("falls back when the relay's response doesn't expose the router's host to the page, or repeats it", async () => {

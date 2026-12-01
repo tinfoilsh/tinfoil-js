@@ -14,6 +14,7 @@ import {
   discoverRouter,
   FALLBACK_ROUTER_HOST,
   fetchRouterAttestationFrom,
+  isRouterHost,
   routerAttestationURL,
   ROUTER_HOST_HEADER,
   type DiscoveryConfig,
@@ -379,6 +380,65 @@ describe("discoverRouter", () => {
     } finally {
       destroyed.mockRestore();
     }
+  });
+});
+
+describe("isRouterHost", () => {
+  it.each(["router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443", "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]"])("accepts %s", (host) => {
+    expect(isRouterHost(host)).toBe(true);
+  });
+
+  it.each([
+    "",
+    "router-%61.example",
+    "a.example%3A443",
+    "a.example,b.example",
+    "a.example, b.example",
+    "a.example.",
+    "a..example",
+    ".a.example",
+    "a_b.example",
+    "router .example",
+    "https://a.example",
+    "a.example/path",
+    "user@a.example",
+    "a.example?q",
+    "a.example#f",
+    "[fe80::1%25en0]",
+    "[fe80::1%en0]",
+    "[2001:0db8::1]",
+    "[2001:db8:0:0:0:0:0:1]",
+    "[192.0.2.1]",
+    "[::1",
+    "[::1]x",
+    "[::1]:0",
+    "a.example:",
+    "a.example:0",
+    "a.example:0443",
+    "a.example:65536",
+    "a.example:+443",
+    "a:b:c",
+    `${"a".repeat(64)}.example`,
+    `${"a".repeat(63)}.`.repeat(4) + "a",
+  ])("rejects %j, so that each router has one spelling", (host) => {
+    expect(isRouterHost(host)).toBe(false);
+  });
+
+  it("accepts labels of 63 characters and a name of 253", () => {
+    const name = [..."abc".split("").map((c) => c.repeat(63)), "d".repeat(61)].join(".");
+    expect(name).toHaveLength(253);
+    expect(isRouterHost(name)).toBe(true);
+    expect(isRouterHost(`${name}a`)).toBe(false);
+  });
+
+  it("falls back when a fetcher names a router under another spelling than its own, even after excluding it", async () => {
+    const routers = routerFetcher((call, nonce) => {
+      const host = call === 0 ? "router-a.example" : "router-%61.example";
+      return { host, document: documentFor(host, nonce) };
+    });
+    const transport = await discoverRouter(config({ verifier: verifier({ rejected: ["router-a.example"] }), fetchRouterAttestation: routers.fetch }));
+    expect(transport.enclave().host()).toBe(FALLBACK_ROUTER_HOST);
+    expect(routers.calls).toHaveLength(2);
   });
 });
 

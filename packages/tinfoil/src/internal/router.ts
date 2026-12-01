@@ -12,7 +12,7 @@ import { NONCE_SIZE, randomNonce, toHex, type Pin, type Verifier } from "@tinfoi
 import { ConfigurationError, messageOf, NetworkError } from "../errors.js";
 import type { AttestationFetcher, Fetch, OnVerificationAttempt, RouterAttestation, RouterAttestationFetcher, VerificationCheck } from "../options.js";
 import { Enclave, type EnclaveConfig } from "./enclave.js";
-import { ATTESTATION_FETCH_TIMEOUT_MS, getFollowingRedirects, isAuthority, MAX_ATTESTATION_BYTES, readBounded, untilAborted } from "./fetch.js";
+import { ATTESTATION_FETCH_TIMEOUT_MS, getFollowingRedirects, MAX_ATTESTATION_BYTES, readBounded, untilAborted } from "./fetch.js";
 import { KeyedTransport, type Mode } from "./transport/transport.js";
 
 // Tinfoil owns the router's name in both namespaces.
@@ -134,10 +134,55 @@ async function fetchCandidate(fetcher: RouterAttestationFetcher, nonce: Uint8Arr
   return { host, document };
 }
 
-/** Requires `host` to be a host name with an optional port that forms an `https` origin with nothing else. */
+/**
+ * Requires `host` to be a router host in its one spelling; see
+ * {@link isRouterHost}. A router named another way is a failed fetch, so an
+ * excluded router can't come back under an alias.
+ */
 function checkRouterHost(host: unknown): asserts host is string {
   if (host === undefined || host === null || host === "") throw new Error(`router fetch named no router: missing ${ROUTER_HOST_HEADER}`);
-  if (typeof host !== "string" || !isAuthority(host)) throw new Error(`router fetch named an invalid host ${JSON.stringify(host)}: want a host with an optional port`);
+  if (typeof host !== "string" || !isRouterHost(host)) throw new Error(`invalid router host ${JSON.stringify(host)}: want a DNS name or IP address with an optional port`);
+}
+
+const LABEL = /^[A-Za-z0-9-]{1,63}$/;
+
+/**
+ * Whether `host` is a DNS name or IPv4 address (labels of ASCII letters,
+ * digits and `-`, separated by single dots, each of at most 63 characters,
+ * at most 253 characters in all), or a bracketed IPv6 address in its
+ * canonical RFC 5952 form, compared without regard to case and with no
+ * zone, optionally followed by `:` and a port from 1 to 65535 with no
+ * leading zero.
+ */
+export function isRouterHost(host: string): boolean {
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    if (end < 0) return false;
+    const literal = host.slice(1, end);
+    const rest = host.slice(end + 1);
+    if (!/^[0-9A-Fa-f:.]+$/.test(literal)) return false;
+    let canonical: string;
+    try {
+      // The URL parser serializes an IPv6 address in its RFC 5952 form.
+      canonical = new URL(`https://[${literal}]/`).hostname;
+    } catch {
+      return false;
+    }
+    if (canonical !== `[${literal.toLowerCase()}]`) return false;
+    return rest === "" || (rest.startsWith(":") && isPort(rest.slice(1)));
+  }
+  let name = host;
+  const colon = host.lastIndexOf(":");
+  if (colon >= 0) {
+    if (!isPort(host.slice(colon + 1))) return false;
+    name = host.slice(0, colon);
+  }
+  return name.length <= 253 && name.split(".").every((label) => LABEL.test(label));
+}
+
+/** Whether `s` is a port from 1 to 65535 in decimal digits with no leading zero. */
+function isPort(s: string): boolean {
+  return /^[1-9][0-9]{0,4}$/.test(s) && Number(s) <= 65535;
 }
 
 /** The fetcher for Tinfoil's router endpoint. */
