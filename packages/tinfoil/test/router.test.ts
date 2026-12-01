@@ -491,6 +491,15 @@ describe("fetchRouterAttestationFrom", () => {
     expect((err as Error).cause).toBeDefined();
   });
 
+  it("quotes only the start of an invalid host in its error", async () => {
+    const host = `${"a".repeat(1 << 20)}/`;
+    const err = await fetchRouterAttestationFrom(DEFAULT_ROUTER_BASE_URL, NONCE, [], async () => routerResponse("doc", host)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    const message = (err as Error).message;
+    expect(message).toContain(`invalid router host "${"a".repeat(256)}…"`);
+    expect(message.length).toBeLessThan(1024);
+  });
+
   it.each([
     ["two different hosts", ["a.example", "b.example"]],
     ["the same host twice", ["a.example", "a.example"]],
