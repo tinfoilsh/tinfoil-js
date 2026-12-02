@@ -1,17 +1,17 @@
 /**
- * Which repository a model's replicas are verified against, and under which
- * policy: the pin that the caller set for the model. Only pinned models are
- * served; the untrusted catalog supplies their replica hosts.
+ * What a model's replicas are verified against, and under which policy: the
+ * pin that the caller set for the model, or without one the trusted project
+ * that the catalog names. The untrusted catalog supplies the replica hosts.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
-import { parseReference, Verifier, type Policy } from "@tinfoilsh/verifier";
+import { parseReference, Verifier, type Pin, type Policy } from "@tinfoilsh/verifier";
 import { AttestationError, ConfigurationError, messageOf } from "../../errors.js";
 import type { Catalog, ModelPin } from "../../options.js";
-import { TRUSTED_REPO_OWNER, trusted } from "./catalog.js";
+import { TRUSTED_PROJECT_NAMESPACE, TRUSTED_REPO_OWNER, trustedProject, trustedRepo } from "./catalog.js";
 
 /**
- * A replica to verify: its host, the reference it is verified against, and the model whose pin set the reference.
+ * A replica to verify: its host, the reference it is verified against, and the model that the reference was resolved for.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -30,6 +30,17 @@ export function replicaKey(r: Replica): string {
   return `${r.host}\0${r.ref}\0${r.model}`;
 }
 
+/**
+ * What a replica of `r` is verified against.
+ *
+ * @experimental The gateway route is new; this API may change without a major version.
+ */
+export function replicaPin(r: Omit<Replica, "host">): Pin {
+  if (r.ref.startsWith(TRUSTED_PROJECT_NAMESPACE)) return { project: r.ref };
+  // Tinfoil owns model names in both namespaces.
+  return { repo: r.ref, project: r.ref };
+}
+
 interface ResolvedPin {
   readonly repo: string;
   readonly verifier: Verifier;
@@ -38,17 +49,20 @@ interface ResolvedPin {
 /** @experimental The gateway route is new; this API may change without a major version. */
 export class GatewayPolicy {
   readonly #pins: ReadonlyMap<string, ResolvedPin>;
+  /** The policy for models without a pin. */
+  readonly #verifier: Verifier;
 
-  private constructor(pins: ReadonlyMap<string, ResolvedPin>) {
+  private constructor(pins: ReadonlyMap<string, ResolvedPin>, verifier: Verifier) {
     this.#pins = pins;
+    this.#verifier = verifier;
   }
 
   /**
    * Checks the pins and builds a verifier for each policy, the gateway's
    * and each pin's own, so that later changes by the caller have no effect;
-   * every failure is a {@link ConfigurationError}, including no pins at
-   * all. The gateway's policy applies to the pins that set none, and it is
-   * checked even when every pin sets its own. `build` builds a verifier
+   * every failure is a {@link ConfigurationError}. The gateway's policy
+   * applies to models without a pin and to the pins that set none, and it
+   * is checked even when every pin sets its own. `build` builds a verifier
    * from a policy; tests replace it.
    */
   static async create(
@@ -56,10 +70,9 @@ export class GatewayPolicy {
     policy: Policy | undefined,
     build: (policy: Policy | undefined) => Promise<Verifier> = defaultVerifier,
   ): Promise<GatewayPolicy> {
-    if (modelPins === undefined || modelPins.size === 0) throw new ConfigurationError("a gateway client requires at least one model pin");
     const verifier = await built(build, policy, "gateway policy");
     const resolved = new Map<string, ResolvedPin>();
-    for (const [model, pin] of modelPins) {
+    for (const [model, pin] of modelPins ?? []) {
       if (model.trim() === "" || !pin.repo.startsWith(TRUSTED_REPO_OWNER)) {
         throw new ConfigurationError(`model pin ${JSON.stringify(model)} repository ${JSON.stringify(pin.repo)} must belong to ${TRUSTED_REPO_OWNER}`);
       }
@@ -71,28 +84,26 @@ export class GatewayPolicy {
       const pinVerifier = pin.policy === undefined ? verifier : await built(build, pin.policy, `model ${JSON.stringify(model)} policy`);
       resolved.set(model, { repo: pin.repo, verifier: pinVerifier });
     }
-    return new GatewayPolicy(resolved);
-  }
-
-  /**
-   * Refuses a model that has no pin with a {@link ConfigurationError}. It
-   * needs no catalog, so a caller checks it before reading one.
-   */
-  requirePin(model: string): void {
-    if (!this.#pins.has(model)) throw new ConfigurationError(`model ${JSON.stringify(model)} is not pinned`);
+    return new GatewayPolicy(resolved, verifier);
   }
 
   /**
    * The replica hosts serving `model` and what they are verified against. A
-   * model that has no pin, or that the catalog has no usable entry for, is
-   * a {@link ConfigurationError}; a catalog that offers a pinned model from
+   * model without a pin that the catalog names no trusted project for, or a
+   * pinned model that it names no trusted repository for, is a
+   * {@link ConfigurationError}; a catalog that offers a pinned model from
    * another repository is an {@link AttestationError}.
    */
   resolve(model: string, catalog: Catalog): { hosts: readonly string[]; replica: Omit<Replica, "host"> } {
-    this.requirePin(model);
-    const pin = this.#pins.get(model)!;
+    const pin = this.#pins.get(model);
     const entry = catalog.get(model);
-    if (!trusted(entry)) {
+    if (pin === undefined) {
+      if (!trustedProject(entry)) {
+        throw new ConfigurationError(`model ${JSON.stringify(model)} is not pinned and has no valid bare ${TRUSTED_PROJECT_NAMESPACE} project with replicas in the gateway catalog`);
+      }
+      return { hosts: entry.hosts, replica: { ref: entry.project, model } };
+    }
+    if (!trustedRepo(entry)) {
       throw new ConfigurationError(`model ${JSON.stringify(model)} has no valid bare ${TRUSTED_REPO_OWNER} repository with replicas in the gateway catalog`);
     }
     const repo = pin.repo.split("@", 1)[0]!;
@@ -112,12 +123,9 @@ export class GatewayPolicy {
     }
   }
 
-  /** The policy that a replica of `r` is verified under: the policy of `r`'s pin. */
+  /** The policy that a replica of `r` is verified under: the policy of `r`'s pin, or the gateway's without one. */
   verifierFor(r: Omit<Replica, "host">): Verifier {
-    const pin = this.#pins.get(r.model);
-    // resolve() gives every replica a pinned model, so this never happens.
-    if (pin === undefined) throw new ConfigurationError(`model ${JSON.stringify(r.model)} is not pinned`);
-    return pin.verifier;
+    return this.#pins.get(r.model)?.verifier ?? this.#verifier;
   }
 }
 

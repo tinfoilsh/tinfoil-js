@@ -120,18 +120,18 @@ export class GatewayHTTPClient {
 
   /**
    * Checks the options before any network I/O, then fetches the catalog
-   * before returning. The client serves only the models that `modelPins`
-   * names, so options without a pin are a {@link ConfigurationError}. A
-   * model's replicas are verified on its first request, so `modelPins` may
-   * name models that the catalog doesn't list. Without a
+   * before returning. The client serves the models that `modelPins` names,
+   * and a model without a pin only from the `tinfoil-inference` config
+   * registry project that the catalog names for it. A model's replicas are
+   * verified on its first request, so `modelPins` may name models that the
+   * catalog doesn't list. Without a
    * non-empty `userCacheSecret`, the client uses the secret that is generated
    * once for the current runtime; when it can't be generated, because
    * `crypto.getRandomValues` throws, the promise rejects with that error
    * unchanged, before any network I/O.
    */
-  static create(options: GatewayOptions): Promise<GatewayHTTPClient> {
-    // Untyped code may still pass nothing, which is refused as having no pins.
-    return createGatewayHTTPClient(options ?? ({} as GatewayOptions), {});
+  static create(options?: GatewayOptions): Promise<GatewayHTTPClient> {
+    return createGatewayHTTPClient(options ?? {}, {});
   }
 
   /**
@@ -160,8 +160,8 @@ export class GatewayHTTPClient {
    * verification, so that `reverify` moves on to the next replica, as
    * `ensureVerified` then does, and a failure of any other category keeps it
    * while it is still valid. When no replica passes or keeps a valid
-   * verification, it rejects with the last failure. A model without a pin is
-   * a {@link ConfigurationError}, and nothing is verified.
+   * verification, it rejects with the last failure. A model that the client
+   * doesn't serve is a {@link ConfigurationError}, and nothing is verified.
    */
   reverify(model: string, options?: CallOptions): Promise<VerificationReport> {
     return this.#transport.reverify(model, options?.signal);
@@ -206,8 +206,9 @@ export class GatewayHTTPClient {
 /**
  * Reads the catalog of the gateway at the root of `host`, a host with an
  * optional port, from `https://{host}/catalog`, keeping only models with
- * replicas of a bare `tinfoilsh/` repository, without a tag or digest. The
- * catalog is untrusted: replicas are verified when they are used.
+ * replicas of a bare `tinfoilsh/` repository or `tinfoil-inference/` project,
+ * without a tag or digest. The catalog is untrusted: replicas are verified
+ * when they are used.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
