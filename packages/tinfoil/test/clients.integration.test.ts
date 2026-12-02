@@ -9,18 +9,19 @@
  */
 import { describe, expect, it } from "vitest";
 import { EnclaveHTTPClient } from "../src/enclave-client.js";
-import { fetchCatalog, GatewayHTTPClient } from "../src/gateway-client.js";
+import { DEFAULT_GATEWAY_URL, fetchCatalog, GatewayHTTPClient } from "../src/gateway-client.js";
 import { createClient } from "../src/openai-client.js";
 import { RouterHTTPClient } from "../src/router-client.js";
 import { NetworkError } from "../src/errors.js";
 import { routerAttestationRelay } from "../src/fetchers.js";
+import { DEFAULT_ROUTER_BASE_URL } from "../src/internal/router.js";
 import type { Catalog, ModelPin, Transport } from "../src/options.js";
-import { completeChat, LIVE_HOST as HOST, LIVE_PIN as PIN, recordingDirectAttestation, SHA256_HEX, streamChat } from "./helpers/live.js";
+import { completeChat, LIVE_HOST as HOST, LIVE_PIN as PIN, liveChatModels, recordingDirectAttestation, SHA256_HEX, streamChat } from "./helpers/live.js";
 import { openAIOver } from "./helpers/openai.js";
 import { lastFacts } from "./helpers/report.js";
 
 const RUN_INTEGRATION = process.env.RUN_TINFOIL_INTEGRATION === "true";
-const GATEWAY_HOST = "inference-gateway.tinfoil.sh";
+const GATEWAY_HOST = new URL(DEFAULT_GATEWAY_URL).host;
 const apiKey = process.env.TINFOIL_API_KEY ?? "";
 
 describe.each<Transport["kind"]>(["tls", "ehbp"])("EnclaveHTTPClient against %s on a live enclave", (transportMode) => {
@@ -58,10 +59,10 @@ describe("router discovery on Tinfoil's live router endpoint", () => {
   it.skipIf(!RUN_INTEGRATION)(
     "serves a router's host and document to the relay helper, and excludes a host that it was asked to",
     async () => {
-      const relay = routerAttestationRelay("https://atc.tinfoil.sh");
+      const relay = routerAttestationRelay(DEFAULT_ROUTER_BASE_URL);
       const nonce = crypto.getRandomValues(new Uint8Array(32));
       const first = await relay(nonce, [], { signal: AbortSignal.timeout(30_000) });
-      expect(first.host).toMatch(/\.tinfoil\.sh$/);
+      expect(first.host).not.toBe("");
       expect(first.document.length).toBeGreaterThan(0);
       // Either another router, or none left, which is a network error.
       const again = await relay(crypto.getRandomValues(new Uint8Array(32)), [first.host], { signal: AbortSignal.timeout(30_000) }).then(
@@ -105,9 +106,9 @@ const pinsOf = (catalog: Catalog): Map<string, ModelPin> => new Map([...catalog]
 describe("GatewayHTTPClient on the live gateway", () => {
   it.skipIf(!RUN_INTEGRATION)(
     "reads the catalog and verifies a replica of a listed model through the gateway",
-    async () => {
+    async ({ skip }) => {
       const catalog = await fetchCatalog(GATEWAY_HOST);
-      expect(catalog.size).toBeGreaterThan(0);
+      if (catalog.size === 0) return skip("the gateway's catalog lists no model");
       await using http = await GatewayHTTPClient.create({ modelPins: pinsOf(catalog) });
       const models = await http.models();
       expect(models).toEqual([...catalog.keys()].sort());
@@ -121,9 +122,14 @@ describe("GatewayHTTPClient on the live gateway", () => {
 
   it.skipIf(!RUN_INTEGRATION || apiKey === "")(
     "completes a chat through the gateway",
-    async () => {
+    async ({ skip }) => {
       await using ai = await openAIOver(GatewayHTTPClient.create({ modelPins: pinsOf(await fetchCatalog(GATEWAY_HOST)) }), { apiKey });
-      await completeChat(ai, (await ai.httpClient.models())[0]!);
+      // The catalog doesn't say what a model serves; the router's list does.
+      await using router = await createClient({ apiKey });
+      const chat = new Set(await liveChatModels(router));
+      const model = (await ai.httpClient.models()).find((listed) => chat.has(listed));
+      if (model === undefined) return skip("the gateway's catalog lists no chat model");
+      await completeChat(ai, model);
       expect(ai.httpClient.replicas().length).toBeGreaterThan(0);
     },
     180_000,

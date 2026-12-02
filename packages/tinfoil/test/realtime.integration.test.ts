@@ -6,18 +6,15 @@
  */
 import { describe, expect, it } from "vitest";
 import { EnclaveHTTPClient } from "../src/enclave-client.js";
-
+import { OpenAIClient } from "../src/openai-client.js";
 import type { PinnedWebSocket } from "../src/options.js";
 import { createRealtimeWebSocket } from "../src/realtime.js";
 import { createWebSocket } from "../src/websocket.js";
-import type { Trust } from "../src/trust.js";
+import { LIVE_HOST as HOST, LIVE_PIN as PIN, liveRealtimeModel, REALTIME_ENDPOINT } from "./helpers/live.js";
 import { openAIOver } from "./helpers/openai.js";
 
 const RUN_INTEGRATION = process.env.RUN_TINFOIL_INTEGRATION === "true";
-const HOST = "inference.tinfoil.sh";
-const ROUTER = "tinfoilsh/confidential-model-router";
-const PIN: Trust = { kind: "eitherPin", repo: ROUTER, project: ROUTER };
-const MODEL = "voxtral-mini-4b-realtime";
+const NO_REALTIME_MODEL = "the router lists no realtime model";
 const apiKey = process.env.TINFOIL_API_KEY ?? "";
 
 function opened(socket: PinnedWebSocket): Promise<void> {
@@ -37,9 +34,11 @@ function opened(socket: PinnedWebSocket): Promise<void> {
 describe("realtime against the live enclave", () => {
   it.skipIf(!RUN_INTEGRATION || apiKey === "")(
     "opens a pinned WebSocket to the realtime endpoint",
-    async () => {
+    async ({ skip }) => {
       const client = await EnclaveHTTPClient.create(HOST, PIN);
-      const socket = await createWebSocket(client, `/v1/realtime?model=${MODEL}`, { headers: { Authorization: `Bearer ${apiKey}` } });
+      const model = await liveRealtimeModel(new OpenAIClient(client, { apiKey }));
+      if (model === undefined) return skip(NO_REALTIME_MODEL);
+      const socket = await createWebSocket(client, `${REALTIME_ENDPOINT}?model=${model}`, { headers: { Authorization: `Bearer ${apiKey}` } });
       await opened(socket);
       socket.close();
     },
@@ -48,9 +47,11 @@ describe("realtime against the live enclave", () => {
 
   it.skipIf(!RUN_INTEGRATION || apiKey === "")(
     "starts a realtime session through the OpenAI client and receives a server event",
-    async () => {
+    async ({ skip }) => {
       const ai = await openAIOver(EnclaveHTTPClient.create(HOST, PIN, {}), { apiKey });
-      const rt = await createRealtimeWebSocket(ai, { model: MODEL });
+      const model = await liveRealtimeModel(ai);
+      if (model === undefined) return skip(NO_REALTIME_MODEL);
+      const rt = await createRealtimeWebSocket(ai, { model });
       const first = await new Promise<{ type?: string }>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("timed out waiting for a server event")), 30_000);
         rt.on("event", (event) => {

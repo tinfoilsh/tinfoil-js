@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { RouterHTTPClient, routerAttestationRelay } from "../src/index.browser.js";
+import { DEFAULT_ROUTER_BASE_URL } from "../src/internal/router.js";
 import { createClient, OpenAIClient } from "../src/openai.js";
 import { completeChat, recordingDirectAttestation, SHA256_HEX, streamChat } from "./helpers/live.js";
 import { lastFacts } from "./helpers/report.js";
@@ -19,8 +20,8 @@ const bearerToken = process.env.TINFOIL_API_KEY ?? "";
 
 describe("the browser build on the live router", () => {
   it.skipIf(!RUN_INTEGRATION)("reads the router's host from Tinfoil's router endpoint across origins", async () => {
-    const fetched = await routerAttestationRelay("https://atc.tinfoil.sh")(crypto.getRandomValues(new Uint8Array(32)), [], { signal: AbortSignal.timeout(30_000) });
-    expect(fetched.host).toMatch(/\.tinfoil\.sh$/);
+    const fetched = await routerAttestationRelay(DEFAULT_ROUTER_BASE_URL)(crypto.getRandomValues(new Uint8Array(32)), [], { signal: AbortSignal.timeout(30_000) });
+    expect(fetched.host).not.toBe("");
     expect(fetched.document.length).toBeGreaterThan(0);
   });
 

@@ -8,6 +8,7 @@
  */
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
 import { Enclave, fromVerify, RejectedError, VERIFICATION_RETRY_DELAY_MS, type EnclaveConfig } from "../src/internal/enclave.js";
+import { DEFAULT_ROUTER_PIN, FALLBACK_ROUTER_HOST } from "../src/internal/router.js";
 import { VerifiedEnclave } from "../src/internal/verified.js";
 import { verifiedReport } from "./helpers/report.js";
 import type { Fetch } from "../src/options.js";
@@ -399,8 +400,8 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
 });
 
 describe("Enclave against a live enclave", () => {
-  it.skipIf(!RUN_INTEGRATION)("verifies inference.tinfoil.sh under the embedded roots", async () => {
-    const enclave = await Enclave.create({ host: "inference.tinfoil.sh", pin: { repo: "tinfoilsh/confidential-model-router", project: "tinfoilsh/confidential-model-router" } });
+  it.skipIf(!RUN_INTEGRATION)("verifies the fallback router under the embedded roots", async () => {
+    const enclave = await Enclave.create({ host: FALLBACK_ROUTER_HOST, pin: DEFAULT_ROUTER_PIN });
     const v = (await enclave.verify()).verifiedFacts;
     expect(v.tlsPublicKeyFP).toMatch(/^[0-9a-f]{64}$/);
     expect(v.hpkePublicKey).toMatch(/^[0-9a-f]{64}$/);

@@ -8,7 +8,8 @@
 import { generateText, streamText } from "ai";
 import { describe, expect, it } from "vitest";
 import { createTinfoil } from "../src/internal/ai-sdk.js";
-import { LIVE_MODEL, SHA256_HEX, TERMINAL_FINISH_REASONS } from "./helpers/live.js";
+import { OpenAIClient } from "../src/openai-client.js";
+import { liveChatModel, SHA256_HEX, TERMINAL_FINISH_REASONS } from "./helpers/live.js";
 import { lastFacts } from "./helpers/report.js";
 
 const RUN_INTEGRATION = process.env.RUN_TINFOIL_INTEGRATION === "true";
@@ -23,12 +24,13 @@ describe("createTinfoil against the live router", () => {
       const tinfoil = await createTinfoil({ apiKey });
       await using client = tinfoil.httpClient;
       expect(lastFacts(client)?.tlsPublicKeyFP).toMatch(SHA256_HEX);
+      const model = await liveChatModel(new OpenAIClient(client, { apiKey }));
 
-      const generated = await generateText({ model: tinfoil(LIVE_MODEL), prompt: "Say the single word: pong", maxOutputTokens: MAX_OUTPUT_TOKENS });
+      const generated = await generateText({ model: tinfoil(model), prompt: "Say the single word: pong", maxOutputTokens: MAX_OUTPUT_TOKENS });
       expect(TERMINAL_FINISH_REASONS).toContain(generated.finishReason);
       if (generated.finishReason === "stop") expect(generated.text.length).toBeGreaterThan(0);
 
-      const streamed = streamText({ model: tinfoil(LIVE_MODEL), prompt: "Count from 1 to 20, separated by spaces.", maxOutputTokens: MAX_OUTPUT_TOKENS });
+      const streamed = streamText({ model: tinfoil(model), prompt: "Count from 1 to 20, separated by spaces.", maxOutputTokens: MAX_OUTPUT_TOKENS });
       let parts = 0;
       let finished = false;
       for await (const part of streamed.fullStream) {
@@ -41,7 +43,7 @@ describe("createTinfoil against the live router", () => {
       expect(TERMINAL_FINISH_REASONS).toContain(await streamed.finishReason);
 
       const controller = new AbortController();
-      const aborted = streamText({ model: tinfoil(LIVE_MODEL), prompt: "Write a very long story about a dragon.", maxOutputTokens: MAX_OUTPUT_TOKENS, abortSignal: controller.signal });
+      const aborted = streamText({ model: tinfoil(model), prompt: "Write a very long story about a dragon.", maxOutputTokens: MAX_OUTPUT_TOKENS, abortSignal: controller.signal });
       let before = 0;
       await expect(
         (async () => {
@@ -56,7 +58,7 @@ describe("createTinfoil against the live router", () => {
       // The system message limits the answer to one word. The answer is
       // checked only when the model finished it: a budget that ran out says
       // nothing about whether the instruction reached the model.
-      const system = await generateText({ model: tinfoil(LIVE_MODEL), system: "Answer with exactly one word.", prompt: "What colour is the sky?", maxOutputTokens: MAX_OUTPUT_TOKENS });
+      const system = await generateText({ model: tinfoil(model), system: "Answer with exactly one word.", prompt: "What colour is the sky?", maxOutputTokens: MAX_OUTPUT_TOKENS });
       expect(TERMINAL_FINISH_REASONS).toContain(system.finishReason);
       if (system.finishReason === "stop") {
         const words = system.text.trim().replace(/[.!]+$/, "").split(/\s+/);

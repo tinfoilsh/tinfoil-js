@@ -2,20 +2,23 @@
  * The live service the integration lanes run against, and the requests they
  * make through an OpenAI client. The checks throw plain errors rather than
  * using a test runner's assertions, so the same helpers serve the Node,
- * browser and Bun lanes. The live model reasons before it answers, so a
- * finished reply may carry its text in a reasoning field with empty content;
- * the checks are on the completion's shape and its terminal finish reason,
- * and on the text only when the model finished its answer.
+ * browser and Bun lanes. The models come from the router's own list, so no
+ * test names one. A live model may reason before it answers, so a finished
+ * reply may carry its text in a reasoning field with empty content; the
+ * checks are on the completion's shape and its terminal finish reason, and
+ * on the text only when the model finished its answer.
  */
 import type OpenAI from "openai";
+import { DEFAULT_ROUTER_NAME, FALLBACK_ROUTER_HOST } from "../../src/internal/router.js";
 import type { AttestationFetcher } from "../../src/options.js";
 import type { Trust } from "../../src/trust.js";
 
-export const LIVE_HOST = "inference.tinfoil.sh";
-export const LIVE_REPO = "tinfoilsh/confidential-model-router";
+export const LIVE_HOST = FALLBACK_ROUTER_HOST;
 /** The router's name is Tinfoil's in both namespaces. */
-export const LIVE_PIN: Trust = { kind: "eitherPin", repo: LIVE_REPO, project: LIVE_REPO };
-export const LIVE_MODEL = "gpt-oss-120b";
+export const LIVE_PIN: Trust = { kind: "eitherPin", repo: DEFAULT_ROUTER_NAME, project: DEFAULT_ROUTER_NAME };
+const CHAT_ENDPOINT = "/v1/chat/completions";
+export const REALTIME_ENDPOINT = "/v1/realtime";
+const CHAT_TYPE = "chat";
 /** The finish reasons a completed request ends with: the answer finished, or the token budget ran out. */
 export const TERMINAL_FINISH_REASONS: readonly string[] = ["stop", "length"];
 /** The lowercase hex of a SHA-256 fingerprint, the form an attested TLS key takes. */
@@ -38,6 +41,42 @@ export function recordingDirectAttestation(hosts: string[]): AttestationFetcher 
   };
 }
 
+/** A model as the router lists it; the fields beyond `id` are the router's own. */
+interface ListedModel {
+  readonly id: string;
+  readonly type?: string;
+  readonly endpoints?: readonly string[];
+  readonly deprecated?: boolean;
+  readonly experimental?: boolean;
+}
+
+/** The models that the router `ai` reaches lists as serving `endpoint`, in its order, without deprecated and experimental ones. */
+async function liveModels(ai: OpenAI, endpoint: string): Promise<ListedModel[]> {
+  const models: ListedModel[] = [];
+  for await (const model of ai.models.list()) {
+    const listed: ListedModel = model;
+    if (listed.endpoints?.includes(endpoint) && !listed.deprecated && !listed.experimental) models.push(listed);
+  }
+  return models;
+}
+
+/** The names of the chat models that the router `ai` reaches lists. */
+export async function liveChatModels(ai: OpenAI): Promise<string[]> {
+  return (await liveModels(ai, CHAT_ENDPOINT)).filter((model) => model.type === CHAT_TYPE).map((model) => model.id);
+}
+
+/** The first chat model that the router `ai` reaches lists. */
+export async function liveChatModel(ai: OpenAI): Promise<string> {
+  const [model] = await liveChatModels(ai);
+  if (model === undefined) throw new Error("the router lists no chat model");
+  return model;
+}
+
+/** The first model that the router `ai` reaches lists as serving realtime sessions, if any. */
+export async function liveRealtimeModel(ai: OpenAI): Promise<string | undefined> {
+  return (await liveModels(ai, REALTIME_ENDPOINT))[0]?.id;
+}
+
 interface ReplyMessage {
   readonly role?: string;
   readonly content?: string | null;
@@ -49,9 +88,9 @@ function check(condition: boolean, message: string): void {
   if (!condition) throw new Error(message);
 }
 
-/** Completes one chat through `ai` and returns the reply's finish reason and text, checking the reply's shape. */
-export async function completeChat(ai: OpenAI, model = LIVE_MODEL): Promise<{ finishReason: string; text: string }> {
-  const reply = await ai.chat.completions.create({ model, messages: [{ role: "user", content: "Say the single word: pong" }], max_tokens: 512 });
+/** Completes one chat through `ai`, with the router's first chat model unless `model` names one, and returns the reply's finish reason and text, checking the reply's shape. */
+export async function completeChat(ai: OpenAI, model?: string): Promise<{ finishReason: string; text: string }> {
+  const reply = await ai.chat.completions.create({ model: model ?? (await liveChatModel(ai)), messages: [{ role: "user", content: "Say the single word: pong" }], max_tokens: 512 });
   check(reply.choices.length > 0, "completion has no choices");
   const choice = reply.choices[0]!;
   const message = choice.message as ReplyMessage;
@@ -63,12 +102,13 @@ export async function completeChat(ai: OpenAI, model = LIVE_MODEL): Promise<{ fi
 }
 
 /**
- * Streams one chat through `ai` and returns how many chunks carried text and
- * the finish reason, checking that more than one chunk arrived before the
- * final one and that the final one is terminal.
+ * Streams one chat through `ai`, with the router's first chat model unless
+ * `model` names one, and returns how many chunks carried text and the finish
+ * reason, checking that more than one chunk arrived before the final one and
+ * that the final one is terminal.
  */
-export async function streamChat(ai: OpenAI, model = LIVE_MODEL): Promise<{ deltas: number; finishReason: string }> {
-  const stream = await ai.chat.completions.create({ model, messages: [{ role: "user", content: "Count from 1 to 20, separated by spaces." }], stream: true, max_tokens: 512 });
+export async function streamChat(ai: OpenAI, model?: string): Promise<{ deltas: number; finishReason: string }> {
+  const stream = await ai.chat.completions.create({ model: model ?? (await liveChatModel(ai)), messages: [{ role: "user", content: "Count from 1 to 20, separated by spaces." }], stream: true, max_tokens: 512 });
   let deltas = 0;
   let finishReason: string | undefined;
   for await (const chunk of stream) {
