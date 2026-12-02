@@ -477,7 +477,7 @@ export interface ReplicaVerification {
   readonly models: readonly string[];
   /** The repository or project that the replica is verified against. */
   readonly reference: string;
-  /** The pinned model that the replica serves. */
+  /** The model that the replica serves: a pinned one, or one served from its catalog project. */
   readonly pinnedModel: string;
   /**
    * The report of the replica's verification that requests are bound to now:
