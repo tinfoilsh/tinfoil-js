@@ -100,13 +100,6 @@ describe("GatewayHTTPClient.create", () => {
     for (const options of cases) {
       await expect(createGatewayHTTPClient(options, { ...s, verifier: v }), JSON.stringify(options.url)).rejects.toBeInstanceOf(ConfigurationError);
     }
-    // A gateway client serves only pinned models, so it can't be created without a pin.
-    for (const modelPins of [undefined, new Map()]) {
-      const options = { url: GATEWAY_URL, modelPins } as GatewayOptions;
-      await expect(createGatewayHTTPClient(options, { ...s, verifier: v })).rejects.toThrow(/requires at least one model pin/);
-      await expect(GatewayHTTPClient.create(options)).rejects.toBeInstanceOf(ConfigurationError);
-    }
-    await expect(GatewayHTTPClient.create(undefined as unknown as GatewayOptions)).rejects.toBeInstanceOf(ConfigurationError);
     expect(s.calls).toEqual([]);
     expect(DEFAULT_GATEWAY_URL).toBe("https://inference-gateway.tinfoil.sh/");
   });
@@ -126,6 +119,11 @@ describe("GatewayHTTPClient.create", () => {
     expect(client.baseURL).toBe(GATEWAY_URL);
     expect(await client.models()).toEqual(["other", "test-model"]);
     expect(client.replicas()).toEqual([]);
+    // Without a pin, a model that the catalog names by repository alone is not served.
+    for (const modelPins of [undefined, new Map()]) {
+      const unpinned = await createGatewayHTTPClient({ modelPins, url: GATEWAY_URL }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });
+      expect(await unpinned.models()).toEqual([]);
+    }
     const supplied = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL, catalog: () => new Map() as Catalog }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });
     expect(await supplied.models()).toEqual([]);
     const bare = await createGatewayHTTPClient({ modelPins: PINS, url: "https://gateway.example" }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });

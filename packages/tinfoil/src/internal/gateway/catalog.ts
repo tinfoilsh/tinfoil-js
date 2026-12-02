@@ -1,6 +1,7 @@
 /**
- * The gateway's catalog: which models it serves, from which repository, on
- * which replica hosts. It is untrusted; replicas are verified when used.
+ * The gateway's catalog: which models it serves, from which repository or
+ * project, on which replica hosts. It is untrusted; replicas are verified
+ * when used.
  * A client fetches it on first use and refreshes it on use every ten
  * seconds, which is how often the gateway reloads its own configuration.
  *
@@ -16,15 +17,18 @@ export const CATALOG_FETCH_TIMEOUT_MS = 10_000;
 export const CATALOG_REFRESH_INTERVAL_MS = 10_000;
 export const MAX_CATALOG_BYTES = 2 << 20;
 export const TRUSTED_REPO_OWNER = "tinfoilsh/";
+/** The config registry namespace of Tinfoil's model enclaves, which the client trusts without a pin. */
+export const TRUSTED_PROJECT_NAMESPACE = "tinfoil-inference/";
 
 /**
  * Reads the catalog of the gateway at `gatewayURL`, a validated HTTPS URL
  * (its origin, or the URL that it is mounted under, with or without a
  * trailing `/`), from `catalog` joined under it, with `fetchImpl`, keeping
- * only models with replicas of a bare `tinfoilsh/` repository, without a
- * tag or digest. Anything but a 200 response, or a body over the size cap
- * or not a JSON object of entries, is a {@link NetworkError}; a call that
- * `signal` aborts rejects with the signal's own reason.
+ * only models with replicas of a bare `tinfoilsh/` repository or
+ * `tinfoil-inference/` project, without a tag or digest. Anything but a 200
+ * response, or a body over the size cap or not a JSON object of entries, is
+ * a {@link NetworkError}; a call that `signal` aborts rejects with the
+ * signal's own reason.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -78,13 +82,23 @@ export function parseCatalog(body: Uint8Array): Catalog {
 
 /** The entry `value` describes, with absent fields empty; undefined when a present field has the wrong type. */
 function catalogEntry(value: unknown): CatalogEntry | undefined {
-  if (value === null) return { repo: "", hosts: [] };
+  if (value === null) return { repo: "", project: "", hosts: [] };
   if (typeof value !== "object" || Array.isArray(value)) return undefined;
-  const { repo, hosts } = value as { repo?: unknown; hosts?: unknown };
+  const { repo, project, hosts } = value as { repo?: unknown; project?: unknown; hosts?: unknown };
   if (repo !== undefined && repo !== null && typeof repo !== "string") return undefined;
+  if (project !== undefined && project !== null && typeof project !== "string") return undefined;
   if (hosts !== undefined && hosts !== null && !(Array.isArray(hosts) && hosts.every((h) => typeof h === "string"))) return undefined;
   // Only a host with an optional port can be a replica to verify; anything else is dropped.
-  return { repo: (repo as string | undefined) ?? "", hosts: Object.freeze(((hosts as string[] | undefined) ?? []).filter(isAuthority)) };
+  return { repo: (repo as string | undefined) ?? "", project: (project as string | undefined) ?? "", hosts: Object.freeze(((hosts as string[] | undefined) ?? []).filter(isAuthority)) };
+}
+
+/**
+ * Whether an entry is usable, by its repository or by its project.
+ *
+ * @experimental The gateway route is new; this API may change without a major version.
+ */
+export function trusted(entry: CatalogEntry | undefined): entry is CatalogEntry {
+  return trustedRepo(entry) || trustedProject(entry);
 }
 
 /**
@@ -92,11 +106,23 @@ function catalogEntry(value: unknown): CatalogEntry | undefined {
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
-export function trusted(entry: CatalogEntry | undefined): entry is CatalogEntry {
-  if (entry === undefined) return false;
+export function trustedRepo(entry: CatalogEntry | undefined): entry is CatalogEntry {
+  return entry !== undefined && bareUnder(entry.repo, TRUSTED_REPO_OWNER) && entry.hosts.length > 0;
+}
+
+/**
+ * Whether an entry names a bare project of the trusted namespace and at least one replica.
+ *
+ * @experimental The gateway route is new; this API may change without a major version.
+ */
+export function trustedProject(entry: CatalogEntry | undefined): entry is CatalogEntry & { readonly project: string } {
+  return entry !== undefined && bareUnder(entry.project ?? "", TRUSTED_PROJECT_NAMESPACE) && entry.hosts.length > 0;
+}
+
+/** Whether `ref` is `owner`'s name, without a tag or digest. */
+function bareUnder(ref: string, owner: string): boolean {
   try {
-    const ref = parseReference(entry.repo);
-    return ref.repo === entry.repo && entry.repo.startsWith(TRUSTED_REPO_OWNER) && entry.hosts.length > 0;
+    return parseReference(ref).repo === ref && ref.startsWith(owner);
   } catch {
     return false;
   }

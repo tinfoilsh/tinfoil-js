@@ -99,8 +99,8 @@ describe("createClient on the live router", () => {
   );
 });
 
-/** Pins every model that `catalog` lists to the repository that it names. */
-const pinsOf = (catalog: Catalog): Map<string, ModelPin> => new Map([...catalog].map(([model, entry]) => [model, { repo: entry.repo }]));
+/** Pins every model that `catalog` lists without a project to the repository that it names. */
+const pinsOf = (catalog: Catalog): Map<string, ModelPin> => new Map([...catalog].filter(([, entry]) => !entry.project).map(([model, entry]) => [model, { repo: entry.repo }]));
 
 describe("GatewayHTTPClient on the live gateway", () => {
   it.skipIf(!RUN_INTEGRATION)(
@@ -113,7 +113,8 @@ describe("GatewayHTTPClient on the live gateway", () => {
       expect(models).toEqual([...catalog.keys()].sort());
       const verification = await http.ensureVerified(models[0]!);
       expect(verification.verifiedFacts?.hpkePublicKey).toMatch(SHA256_HEX);
-      expect(http.replicas().map((r) => r.reference)).toEqual([catalog.get(models[0]!)!.repo]);
+      const entry = catalog.get(models[0]!)!;
+      expect(http.replicas().map((r) => r.reference)).toEqual([entry.project || entry.repo]);
     },
     180_000,
   );

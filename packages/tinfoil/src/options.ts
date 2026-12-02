@@ -445,17 +445,19 @@ export interface ModelPin {
 }
 
 /**
- * One model's untrusted repository and replica hosts from a gateway catalog.
+ * One model's untrusted repository, config registry project and replica hosts from a gateway catalog.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
 export interface CatalogEntry {
   readonly repo: string;
+  /** Absent or "" names none. */
+  readonly project?: string;
   readonly hosts: readonly string[];
 }
 
 /**
- * Model name → untrusted repository and replica entry.
+ * Model name → untrusted repository, project and replica entry.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -473,7 +475,7 @@ export interface ReplicaVerification {
   readonly host: string;
   /** The model names that requests through the replica named, sorted; they are not attested identities. */
   readonly models: readonly string[];
-  /** The repository that the replica is verified against. */
+  /** The repository or project that the replica is verified against. */
   readonly reference: string;
   /** The pinned model that the replica serves. */
   readonly pinnedModel: string;
@@ -500,12 +502,13 @@ export interface ReplicaVerification {
  */
 export interface GatewayOptions {
   /**
-   * Pins models to repositories. The client serves only the models that it
-   * has pins for, so at least one pin is required, and a request for any
+   * Pins models to repositories. A model without a pin is served only from
+   * the `tinfoil-inference` config registry project that the catalog names
+   * for it, which its replicas are verified against; a request for any
    * other model is a {@link ConfigurationError} that contacts no replica.
    */
-  readonly modelPins: ReadonlyMap<string, ModelPin>;
-  /** The policy for pins that set none; undefined selects the defaults. It is checked even when every pin sets its own. */
+  readonly modelPins?: ReadonlyMap<string, ModelPin>;
+  /** The policy for models without a pin and for pins that set none; undefined selects the defaults. It is checked even when every pin sets its own. */
   readonly policy?: Policy;
   /** Called with each replica's verified facts. A rejected replica is skipped for the next replica of the model. */
   readonly verificationCheck?: VerificationCheck;

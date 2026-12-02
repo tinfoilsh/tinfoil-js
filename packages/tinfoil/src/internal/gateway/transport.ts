@@ -20,7 +20,7 @@ import { withEnclaveURL } from "../transport/header.js";
 import { withReplay } from "../transport/replay.js";
 import { isKeyRejection, KeyedTransport, optionsOf, shapeOf } from "../transport/transport.js";
 import { CatalogCache, fetchCatalogWith } from "./catalog.js";
-import { GatewayPolicy, replicaKey, type Replica } from "./policy.js";
+import { GatewayPolicy, replicaKey, replicaPin, type Replica } from "./policy.js";
 import { CACHE_PREFIX_HEADER, MODEL_HEADER, prepare } from "./prepare.js";
 
 export const SEAL_HEADER = "X-Tinfoil-Seal";
@@ -134,8 +134,6 @@ export class GatewayTransport {
 
   async #verifyModel(model: string, signal: AbortSignal | undefined, force: boolean): Promise<VerificationReport> {
     if (this.#closed) throw closedError();
-    // An unpinned model is refused before the catalog is read, so it starts no fetch.
-    this.#config.policy.requirePin(model);
     const catalog = await this.#catalog(signal);
     const { hosts, replica } = this.#config.policy.resolve(model, catalog);
     let failure: unknown;
@@ -187,7 +185,6 @@ export class GatewayTransport {
     const original = init?.body !== undefined ? init.body : request?.body;
     const prepared = await prepare(shape, shape.headers, original, this.#config.secret, undefined, signal);
     const model = prepared.headers.get(MODEL_HEADER) ?? "";
-    this.#config.policy.requirePin(model);
     const catalog = await this.#catalog(signal);
     const { hosts, replica } = this.#config.policy.resolve(model, catalog);
     const prefix = prepared.headers.get(CACHE_PREFIX_HEADER) ?? "";
@@ -263,8 +260,7 @@ export class GatewayTransport {
       host: r.host,
       // The gateway relays attestation under its own URL.
       relayURL: c.baseURL,
-      // Tinfoil owns model names in both namespaces.
-      pin: { repo: r.ref, project: r.ref },
+      pin: replicaPin(r),
       verifier: c.policy.verifierFor(r),
       verificationCheck: c.verificationCheck,
       onVerificationAttempt: c.onVerificationAttempt,
