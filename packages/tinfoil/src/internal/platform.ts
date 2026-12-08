@@ -31,16 +31,19 @@ export const MIN_BUN_FOR_TLS_MODE = "1.4.0";
 export const MIN_BUN_FOR_PINNED_WEBSOCKETS = "1.4.4";
 
 /**
- * The oldest Deno whose `node:https` and `ws` both run a caller's
- * certificate check. Through 2.7.0 `node:https` never calls it, so a peer
- * without the attested key would receive the request; 2.7.14 runs it for
- * `node:https` and crashes on a rejected `ws` connection.
+ * The oldest Deno that the SDK pins connections on, the first of the 2.9
+ * LTS line. Through 2.7.0 `node:https` never runs a caller's certificate
+ * check, so a peer without the attested key would receive the request;
+ * 2.7.14 runs it for `node:https` and crashes on a rejected `ws`
+ * connection; from 2.8.0 `node:tls` runs the check and applies the TLS
+ * version that a connection asks for, but the SDK supports only the LTS
+ * line from there.
  */
-export const MIN_DENO_FOR_TLS_MODE = "2.8.0";
+export const MIN_DENO_FOR_TLS_MODE = "2.9.0";
 
 /** Why the TLS mode and a pinned WebSocket are refused on a Deno older than {@link MIN_DENO_FOR_TLS_MODE}. */
 export function pinningUnavailableOnDeno(version: string): string {
-  return `pinning the server certificate needs Deno ${MIN_DENO_FOR_TLS_MODE} or later: Deno ${version} connects without running the caller's certificate check; for requests, the EHBP transport ({ kind: "ehbp" }) seals request and response bodies to the enclave's key instead`;
+  return `pinning the server certificate needs Deno ${MIN_DENO_FOR_TLS_MODE} or later, and this is Deno ${version}; for requests, the EHBP transport ({ kind: "ehbp" }) seals request and response bodies to the enclave's key instead`;
 }
 
 /** Why the TLS mode is refused on a Bun older than {@link MIN_BUN_FOR_TLS_MODE}. */
@@ -105,10 +108,26 @@ function parseVersion(v: string): readonly [number, number, number] | undefined 
   return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
-/** TLS pinning where the runtime checks a connection before it sends over it (Node, Bun from {@link MIN_BUN_FOR_TLS_MODE}, Deno from {@link MIN_DENO_FOR_TLS_MODE}); EHBP anywhere else. */
+/**
+ * TLS pinning where the runtime checks a connection before it sends over it
+ * (Node, Bun from {@link MIN_BUN_FOR_TLS_MODE}, Deno from
+ * {@link MIN_DENO_FOR_TLS_MODE}) and its TLS library has the hybrid key
+ * exchange that {@link pinnedGroups} requires; EHBP anywhere else, such as
+ * on a Node linked against an OpenSSL older than 3.5.
+ */
 export function defaultTransportMode(globals: RuntimeGlobals = globalThis as RuntimeGlobals): TransportMode {
   const pins = bunOlderThan(MIN_BUN_FOR_TLS_MODE, globals) === undefined && denoOlderThan(MIN_DENO_FOR_TLS_MODE, globals) === undefined;
-  return isServerRuntime(globals) && pins ? "tls" : "ehbp";
+  return isServerRuntime(globals) && pins && hasHybridKeyExchange() ? "tls" : "ehbp";
+}
+
+/** Whether the runtime's TLS library has the hybrid key exchange that {@link pinnedGroups} requires. */
+function hasHybridKeyExchange(): boolean {
+  try {
+    pinnedGroups();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Rejects a mode the platform can't provide. */
@@ -164,9 +183,9 @@ export interface TLSLibrary {
  * without `X25519MLKEM768`, such as a Node linked against an OpenSSL older
  * than 3.5, is a {@link ConfigurationError}.
  *
- * Deno's TLS stack accepts any group name and ignores the setting, and
- * the TLS version too, so on Deno the connection uses Deno's default TLS
- * settings, which may include TLS 1.2 and classical groups.
+ * Deno's TLS stack accepts any group name and ignores the setting, so on
+ * Deno the connection offers Deno's default groups, classical ones
+ * included; it does apply the TLS version.
  */
 export function pinnedGroups(tls: TLSLibrary | undefined = runtimeTLS()): string {
   if (tls === undefined) throw new ConfigurationError(`${NO_HYBRID_KEX}: the runtime has no node:tls module to configure the connection with`);

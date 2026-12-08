@@ -21,13 +21,13 @@ export type Fetch = (...args: Parameters<typeof globalThis.fetch>) => ReturnType
 /**
  * How a client protects its traffic to an enclave: {@link TLS} or
  * {@link EHBP}, told apart by `kind`. Undefined selects the platform's
- * default: `{ kind: "tls" }` on Node, Bun 1.4.0 or later and Deno 2.8.0 or
+ * default: `{ kind: "tls" }` on Node, Bun 1.4.0 or later and Deno 2.9.0 or
  * later, which check a connection before they send over it, and
- * `{ kind: "ehbp" }` in browsers and on an older Bun or Deno. `{ kind: "tls" }`
- * is a {@link ConfigurationError} where the platform can't pin a connection,
- * and so is an unknown `kind`. In a runtime whose TLS library lacks the
- * hybrid key exchange that {@link TLS} requires, the default is a
- * {@link ConfigurationError} too, rather than a quiet switch to EHBP.
+ * `{ kind: "ehbp" }` in browsers, on an older Bun or Deno, and where the
+ * runtime's TLS library lacks the hybrid key exchange that {@link TLS}
+ * requires. `{ kind: "tls" }` is a {@link ConfigurationError} where the
+ * platform can't pin a connection as {@link TLS} requires, and so is an
+ * unknown `kind`.
  */
 export type Transport = TLS | EHBP;
 
@@ -41,14 +41,15 @@ export type Transport = TLS | EHBP;
  * and `SecP384r1MLKEM1024`, in that order, leaving out those that the
  * runtime's TLS library lacks (Bun offers only `X25519MLKEM768`). Against a
  * server that doesn't accept TLS 1.3 with one of these groups, the
- * handshake fails with a {@link NetworkError} before the request is sent. A runtime whose TLS library lacks
- * `X25519MLKEM768`, such as a Node linked against an OpenSSL older than
- * 3.5, can't use this transport: a client that would use it, by choice or
- * by default, is a {@link ConfigurationError} at construction. Deno's TLS
- * stack ignores these settings, so on Deno the connection uses Deno's
- * default TLS settings instead. The settings are the connection's own: the
- * client doesn't change the process-wide TLS defaults, and a weaker default
- * doesn't apply to a pinned connection.
+ * handshake fails with a {@link NetworkError} before the request is sent.
+ * A runtime whose TLS library lacks `X25519MLKEM768`, such as a Node linked
+ * against an OpenSSL older than 3.5, can't use this transport: choosing it
+ * there is a {@link ConfigurationError} at construction, and the default
+ * there is EHBP. Deno applies the TLS version but not the groups, so on
+ * Deno a pinned connection offers Deno's default groups, classical ones
+ * included. The settings are the connection's own: the client doesn't
+ * change the process-wide TLS defaults, and a weaker default doesn't apply
+ * to a pinned connection.
  */
 export interface TLS {
   readonly kind: "tls";
@@ -365,13 +366,13 @@ export interface EnclaveOptions {
   /**
    * How requests to the enclave are protected: {@link TLS} or {@link EHBP}.
    * Undefined selects the platform's default: `{ kind: "tls" }` on Node,
-   * Bun 1.4.0 or later and Deno 2.8.0 or later, which check a connection
-   * before they send over it, and `{ kind: "ehbp" }` in browsers and on an
-   * older Bun or Deno. `{ kind: "tls" }` is a {@link ConfigurationError}
-   * where the platform can't pin a connection: in a browser, and on a Bun
-   * older than 1.4.0 or a Deno older than 2.8.0. It is one too, as is the
-   * default, where the runtime's TLS library lacks the hybrid key exchange
-   * that {@link TLS} requires.
+   * Bun 1.4.0 or later and Deno 2.9.0 or later, which check a connection
+   * before they send over it, and `{ kind: "ehbp" }` in browsers, on an
+   * older Bun or Deno, and where the runtime's TLS library lacks the hybrid
+   * key exchange that {@link TLS} requires. `{ kind: "tls" }` is a
+   * {@link ConfigurationError} where the platform can't pin a connection as
+   * {@link TLS} requires: in a browser, on a Bun older than 1.4.0 or a Deno
+   * older than 2.9.0, and without that key exchange.
    */
   readonly transport?: Transport;
   /**
@@ -399,13 +400,13 @@ export interface RouterOptions {
    * How requests to the router are protected: {@link TLS} or {@link EHBP}.
    * An EHBP proxy forwards requests to the router that discovery chooses.
    * Undefined selects the platform's default: `{ kind: "tls" }` on Node,
-   * Bun 1.4.0 or later and Deno 2.8.0 or later, which check a connection
-   * before they send over it, and `{ kind: "ehbp" }` in browsers and on an
-   * older Bun or Deno. `{ kind: "tls" }` is a {@link ConfigurationError}
-   * where the platform can't pin a connection: in a browser, and on a Bun
-   * older than 1.4.0 or a Deno older than 2.8.0. It is one too, as is the
-   * default, where the runtime's TLS library lacks the hybrid key exchange
-   * that {@link TLS} requires.
+   * Bun 1.4.0 or later and Deno 2.9.0 or later, which check a connection
+   * before they send over it, and `{ kind: "ehbp" }` in browsers, on an
+   * older Bun or Deno, and where the runtime's TLS library lacks the hybrid
+   * key exchange that {@link TLS} requires. `{ kind: "tls" }` is a
+   * {@link ConfigurationError} where the platform can't pin a connection as
+   * {@link TLS} requires: in a browser, on a Bun older than 1.4.0 or a Deno
+   * older than 2.9.0, and without that key exchange.
    */
   readonly transport?: Transport;
   /**

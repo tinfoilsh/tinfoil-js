@@ -15,9 +15,10 @@ import type { AddressInfo } from "node:net";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
-import { createEnclaveHTTPClient, type EnclaveHTTPClient } from "../src/enclave-client.js";
+import { createEnclaveHTTPClient, resolveTransport, type EnclaveHTTPClient } from "../src/enclave-client.js";
 import { ConfigurationError, NetworkError } from "../src/errors.js";
-import { HYBRID_GROUPS, pinnedGroups, type TLSLibrary } from "../src/internal/platform.js";
+import { defaultTransportMode, HYBRID_GROUPS, pinnedGroups, type TLSLibrary } from "../src/internal/platform.js";
+import { checkWebSocketCapability } from "../src/internal/websocket.js";
 import type { Fetch, PinnedWebSocket, Transport } from "../src/options.js";
 import { createWebSocket, pinnedWebSocketOptions } from "../src/websocket.js";
 import { KEY_SPKI_FP_SHA256_V1_FORMAT, type Verifier } from "../../verifier/src/index.js";
@@ -270,7 +271,7 @@ describe("a TLS library without the hybrid key exchange", () => {
     expect(() => pinnedGroups(library("X25519", "P-256"))).toThrow(/doesn't implement X25519MLKEM768/);
   });
 
-  it("is refused at construction of a client that pins, chosen or by default, before anything is fetched", async () => {
+  it("refuses the TLS transport at construction, before anything is fetched, and makes EHBP the default", async () => {
     const real = tls.createSecureContext;
     vi.spyOn(tls, "createSecureContext").mockImplementation((options) => {
       if (options?.ecdhCurve?.includes("MLKEM") === true) throw new Error("Failed to set ECDH curve");
@@ -281,16 +282,21 @@ describe("a TLS library without the hybrid key exchange", () => {
       fetched++;
       return new Response(new Uint8Array([1]));
     };
-    for (const transport of [{ kind: "tls" } as const, "default" as const]) {
-      const call = client(hybrid.host, transport, counting);
-      await expect(call).rejects.toBeInstanceOf(ConfigurationError);
-      await expect(call).rejects.toThrow(/requires TLS 1.3 with the hybrid post-quantum key exchange X25519MLKEM768: the runtime's TLS library \(OpenSSL [^)]+\) doesn't implement X25519MLKEM768/);
-    }
+    const call = client(hybrid.host, { kind: "tls" }, counting);
+    await expect(call).rejects.toBeInstanceOf(ConfigurationError);
+    await expect(call).rejects.toThrow(/requires TLS 1.3 with the hybrid post-quantum key exchange X25519MLKEM768: the runtime's TLS library \(OpenSSL [^)]+\) doesn't implement X25519MLKEM768/);
     expect(fetched).toBe(0);
-    // EHBP pins nothing, so it passes the construction checks and goes on to fetch the attestation document.
+    expect(defaultTransportMode()).toBe("ehbp");
+    expect(resolveTransport(undefined).mode).toBe("ehbp");
+    // EHBP pins nothing, so the default passes the construction checks and goes on to fetch the attestation document.
     // The test verifier endorses no HPKE key, so the verification itself fails after that.
-    const sealed = await client(hybrid.host, { kind: "ehbp" }, counting).catch((e: unknown) => e);
-    expect(sealed).not.toBeInstanceOf(ConfigurationError);
-    expect(fetched).toBeGreaterThan(0);
+    for (const transport of [{ kind: "ehbp" } as const, "default" as const]) {
+      const before = fetched;
+      const sealed = await client(hybrid.host, transport, counting).catch((e: unknown) => e);
+      expect(sealed).not.toBeInstanceOf(ConfigurationError);
+      expect(fetched).toBeGreaterThan(before);
+    }
+    // A pinned WebSocket is refused too.
+    expect(() => checkWebSocketCapability()).toThrow(/doesn't implement X25519MLKEM768/);
   });
 });

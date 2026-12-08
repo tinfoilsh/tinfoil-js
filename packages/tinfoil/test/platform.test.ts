@@ -43,15 +43,15 @@ describe("Bun version floors", () => {
 describe("Deno version floor", () => {
   const deno = (version: string): RuntimeGlobals => ({ process: { versions: { node: "22.0.0" } }, Deno: { version: { deno: version } } });
 
-  it("gives a Deno that never runs the certificate check the browser default, and refuses the TLS mode and a pinned WebSocket on it by name", () => {
-    for (const old of ["2.7.14", "2.5.0"]) {
+  it("gives a Deno older than the 2.9 LTS line the browser default, and refuses the TLS mode and a pinned WebSocket on it by name", () => {
+    for (const old of ["2.8.3", "2.7.14", "2.5.0"]) {
       expect(defaultTransportMode(deno(old))).toBe("ehbp");
       expect(() => checkTransportMode("ehbp", deno(old))).not.toThrow();
       expect(() => checkTransportMode("tls", deno(old))).toThrow(ConfigurationError);
-      expect(() => checkTransportMode("tls", deno(old))).toThrow(`needs Deno 2.8.0 or later: Deno ${old} connects without`);
-      expect(() => checkWebSocketCapability(deno(old))).toThrow(`needs Deno 2.8.0 or later: Deno ${old} connects without`);
+      expect(() => checkTransportMode("tls", deno(old))).toThrow(`needs Deno 2.9.0 or later, and this is Deno ${old}`);
+      expect(() => checkWebSocketCapability(deno(old))).toThrow(`needs Deno 2.9.0 or later, and this is Deno ${old}`);
     }
-    for (const current of [MIN_DENO_FOR_TLS_MODE, "2.9.8"]) {
+    for (const current of [MIN_DENO_FOR_TLS_MODE, "2.9.8", "3.0.0"]) {
       expect(defaultTransportMode(deno(current))).toBe("tls");
       expect(() => checkTransportMode("tls", deno(current))).not.toThrow();
       expect(() => checkWebSocketCapability(deno(current))).not.toThrow();
