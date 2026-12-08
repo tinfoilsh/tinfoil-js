@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { createEnclaveHTTPClient, type EnclaveHTTPClient } from "../src/enclave-client.js";
 import { NetworkError } from "../src/errors.js";
 import type { Fetch, PinnedWebSocket } from "../src/options.js";
@@ -29,7 +30,7 @@ type Name = "hybrid" | "tls12" | "classical";
 
 /** The servers that Node runs, and the paths that reached each. */
 async function startPeers(): Promise<{ ports: Record<Name, number>; seen: Record<Name, string[]>; stop: () => Promise<void> }> {
-  const child = spawn("node", [new URL("./helpers/kex-peers.mjs", import.meta.url).pathname], { stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn("node", [fileURLToPath(new URL("./helpers/kex-peers.mjs", import.meta.url))], { stdio: ["pipe", "pipe", "inherit"] });
   const seen: Record<Name, string[]> = { hybrid: [], tls12: [], classical: [] };
   const lines = createInterface({ input: child.stdout! });
   const ports = await new Promise<Record<Name, number>>((resolve, reject) => {

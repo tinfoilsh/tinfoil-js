@@ -74,7 +74,7 @@ The router's trust is fixed to its repository, and the gateway client takes opti
 
 | Platform | Default `transport` | `{ kind: "tls" }` |
 |---|---|---|
-| Node; Bun 1.4.0 or later; Deno 2.9.0 or later | TLS | accepted |
+| Node with OpenSSL 3.5 or later (as every supported Node bundles); Bun 1.4.0 or later; Deno 2.9.0 or later | TLS | accepted |
 | Browsers; Bun before 1.4.0; Deno before 2.9.0 | EHBP | a `ConfigurationError`, since the platform can't pin the connection |
 | Node linked against an OpenSSL older than 3.5 | EHBP | a `ConfigurationError`, since its TLS library lacks the hybrid key exchange that a pinned connection requires (see below) |
 
