@@ -129,6 +129,8 @@ export function checkTransportMode(mode: TransportMode, globals: RuntimeGlobals 
 export function checkPinning(globals: RuntimeGlobals = globalThis as RuntimeGlobals): void {
   const old = denoOlderThan(MIN_DENO_FOR_TLS_MODE, globals);
   if (old !== undefined) throw new ConfigurationError(pinningUnavailableOnDeno(old));
+  // `globals` tell which runtime this is; the groups are probed in the TLS
+  // library that the pinned connections will actually use, the runtime's own.
   pinnedGroups();
 }
 

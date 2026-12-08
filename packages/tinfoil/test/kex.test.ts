@@ -71,9 +71,9 @@ function verifier(): Verifier {
 
 const documentFetch: Fetch = async () => new Response(new Uint8Array([1]));
 
-/** A client of the enclave at `host`; a `fetchDocuments` of null fetches attestation documents as a caller's client does, with the runtime's fetch. */
-async function client(host: string, transport: Transport | undefined = { kind: "tls" }, fetchDocuments: Fetch | null = documentFetch): Promise<EnclaveHTTPClient> {
-  return createEnclaveHTTPClient(host, { kind: "repoPin", repo: "tinfoilsh/repo" }, { transport }, { verifier: verifier(), documentFetch: fetchDocuments ?? undefined, tls: { ca: TEST_CERT } });
+/** A client of the enclave at `host`, with the platform's default transport for "default"; a `fetchDocuments` of null fetches attestation documents as a caller's client does, with the runtime's fetch. */
+async function client(host: string, transport: Transport | "default" = { kind: "tls" }, fetchDocuments: Fetch | null = documentFetch): Promise<EnclaveHTTPClient> {
+  return createEnclaveHTTPClient(host, { kind: "repoPin", repo: "tinfoilsh/repo" }, transport === "default" ? {} : { transport }, { verifier: verifier(), documentFetch: fetchDocuments ?? undefined, tls: { ca: TEST_CERT } });
 }
 
 /** Resolves on the socket's open event, or rejects with its error. */
@@ -281,14 +281,16 @@ describe("a TLS library without the hybrid key exchange", () => {
       fetched++;
       return new Response(new Uint8Array([1]));
     };
-    for (const transport of [{ kind: "tls" } as const, undefined]) {
+    for (const transport of [{ kind: "tls" } as const, "default" as const]) {
       const call = client(hybrid.host, transport, counting);
       await expect(call).rejects.toBeInstanceOf(ConfigurationError);
       await expect(call).rejects.toThrow(/requires TLS 1.3 with the hybrid post-quantum key exchange X25519MLKEM768: the runtime's TLS library \(OpenSSL [^)]+\) doesn't implement X25519MLKEM768/);
     }
     expect(fetched).toBe(0);
-    // EHBP pins nothing, so it is still available.
+    // EHBP pins nothing, so it passes the construction checks and goes on to fetch the attestation document.
+    // The test verifier endorses no HPKE key, so the verification itself fails after that.
     const sealed = await client(hybrid.host, { kind: "ehbp" }, counting).catch((e: unknown) => e);
     expect(sealed).not.toBeInstanceOf(ConfigurationError);
+    expect(fetched).toBeGreaterThan(0);
   });
 });

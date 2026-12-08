@@ -13,8 +13,8 @@
  *
  * Every pinned connection offers TLS 1.3 only, and only the hybrid
  * post-quantum key exchange groups that {@link pinnedGroups} names, so that
- * a server that accepts neither fails the handshake with a
- * {@link NetworkError} before the request is sent. The settings are the
+ * against a server that doesn't accept TLS 1.3 with one of them, the
+ * handshake fails with a {@link NetworkError} before the request is sent. The settings are the
  * connection's own: the runtime's process-wide TLS defaults neither weaken
  * them nor are changed by them.
  */

@@ -39,9 +39,9 @@ export type Transport = TLS | EHBP;
  * Each pinned connection offers TLS 1.3 only, and only the hybrid
  * post-quantum key exchange groups `X25519MLKEM768`, `SecP256r1MLKEM768`
  * and `SecP384r1MLKEM1024`, in that order, leaving out those that the
- * runtime's TLS library lacks (Bun offers only `X25519MLKEM768`). A server
- * that accepts neither fails the handshake with a {@link NetworkError}
- * before the request is sent. A runtime whose TLS library lacks
+ * runtime's TLS library lacks (Bun offers only `X25519MLKEM768`). Against a
+ * server that doesn't accept TLS 1.3 with one of these groups, the
+ * handshake fails with a {@link NetworkError} before the request is sent. A runtime whose TLS library lacks
  * `X25519MLKEM768`, such as a Node linked against an OpenSSL older than
  * 3.5, can't use this transport: a client that would use it, by choice or
  * by default, is a {@link ConfigurationError} at construction. Deno's TLS

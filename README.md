@@ -77,13 +77,13 @@ The router's trust is fixed to its repository, and the gateway client takes opti
 | Node; Bun 1.4.0 or later; Deno 2.8.0 or later | TLS | accepted |
 | Browsers; Bun before 1.4.0; Deno before 2.8.0 | EHBP | a `ConfigurationError`, since the platform can't pin the connection |
 
-A pinned connection, under the TLS transport or as a WebSocket, offers TLS 1.3 only, and only the hybrid post-quantum key exchange groups `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, in that order, leaving out those that the runtime's TLS library lacks. A server that accepts neither fails the handshake with a `NetworkError`, before the request is sent. The settings are the connection's own: the client doesn't change Node's process-wide TLS defaults, such as `tls.DEFAULT_MIN_VERSION`, and a weaker default that the application sets doesn't apply to a pinned connection. Every other connection, such as the attestation fetch, router discovery, the gateway catalog and EHBP requests, keeps the runtime's default TLS settings: those connections carry public data that is verified by signature, or bodies that EHBP seals.
+A pinned connection, under the TLS transport or as a WebSocket, offers TLS 1.3 only, and only the hybrid post-quantum key exchange groups `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, in that order, leaving out those that the runtime's TLS library lacks. Against a server that doesn't accept TLS 1.3 with one of these groups, the handshake fails before anything is sent: a request rejects with a `NetworkError`, and a WebSocket reports the failure through its `error` event. The settings are the connection's own: the client doesn't change Node's process-wide TLS defaults, such as `tls.DEFAULT_MIN_VERSION`, and a weaker default that the application sets doesn't apply to a pinned connection. Every other connection, such as the attestation fetch, router discovery, the gateway catalog and EHBP requests, keeps the runtime's default TLS settings: those connections carry public data that is verified by signature, or bodies that EHBP seals.
 
 | Runtime | Pinned connections |
 |---|---|
 | Node 22.23.4+, 24.22.1+ or 26.12.1+, with its bundled OpenSSL 3.5 or later | TLS 1.3 with the three hybrid groups |
 | Node linked against an OpenSSL older than 3.5, which lacks ML-KEM | no TLS transport: a client that would use it, by choice or by default, is a `ConfigurationError` at construction. Pass `transport: { kind: "ehbp" }` instead |
-| Bun 1.4.0+ (BoringSSL) | TLS 1.3 with `X25519MLKEM768`, the one hybrid group that BoringSSL implements |
+| Bun 1.4.0+ (BoringSSL; pinned WebSockets from 1.4.4) | TLS 1.3 with `X25519MLKEM768`, the one hybrid group that BoringSSL implements |
 | Deno 2.8.0+ | not enforced: Deno's TLS stack ignores the version and group settings, so a pinned connection uses Deno's default TLS settings, which may include TLS 1.2 and classical groups |
 | Browsers | not applicable: a browser can't pin a connection, so it uses EHBP |
 
