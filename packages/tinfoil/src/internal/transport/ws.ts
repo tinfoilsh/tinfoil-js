@@ -7,13 +7,15 @@
  * TLS settings take the same check, on a Bun new enough to run it. On
  * either, nothing is sent before the check passes, and a connection the
  * runtime opened without running the check is closed before it is handed
- * out. Node and Bun only: the browser entry maps this module to a stub.
+ * out. The connection offers TLS 1.3 only, with the hybrid key exchange
+ * groups of the TLS transport mode. Node and Bun only: the browser entry
+ * maps this module to a stub.
  */
 import type * as WS from "ws";
 import { ConfigurationError } from "../../errors.js";
 import type { PinnedWebSocket, WebSocketListenerOptions, WebSocketOptions } from "../../options.js";
 import { checkedWsOptions } from "../ws-options.js";
-import { bunOlderThan, isBun, MIN_BUN_FOR_PINNED_WEBSOCKETS, webSocketsUnavailableOnBun } from "../platform.js";
+import { bunOlderThan, isBun, MIN_BUN_FOR_PINNED_WEBSOCKETS, PINNED_TLS_VERSION, PINNED_TLS_VERSION_NUMBER, pinnedGroups, webSocketsUnavailableOnBun } from "../platform.js";
 import { identityCheck, type IdentityCheck } from "./pin.js";
 import type { TLSOptions } from "./tls.js";
 import { PeerLacksKeyError } from "./transport.js";
@@ -62,6 +64,9 @@ export async function pinnedWsClientOptions(key: string, tls: TLSOptions, onReje
     agent: undefined,
     createConnection: undefined,
     followRedirects: false,
+    minVersion: PINNED_TLS_VERSION,
+    maxVersion: PINNED_TLS_VERSION,
+    ecdhCurve: pinnedGroups(),
     // The library declares the check's result as a boolean; the runtime takes `Error | undefined`, so a boolean would invert it.
     checkServerIdentity: check as unknown as NonNullable<WS.ClientOptions["checkServerIdentity"]>,
   };
@@ -148,7 +153,13 @@ async function openOnNode(url: URL, key: string, protocols: string[] | undefined
 interface BunWebSocketInit {
   readonly protocols?: string[];
   readonly headers?: Record<string, string>;
-  readonly tls?: { readonly ca?: string | Uint8Array; readonly checkServerIdentity?: IdentityCheck };
+  readonly tls?: {
+    readonly ca?: string | Uint8Array;
+    readonly checkServerIdentity?: IdentityCheck;
+    readonly minVersion?: number;
+    readonly maxVersion?: number;
+    readonly ecdhCurve?: string;
+  };
 }
 
 /** Opens through Bun's own WebSocket, an EventTarget whose `addEventListener` takes `once` and `signal` itself. */
@@ -165,6 +176,10 @@ async function openOnBun(url: URL, key: string, protocols: string[] | undefined,
     headers: { ...options.headers },
     tls: {
       ca: tls.ca,
+      // Bun's WebSocket takes the TLS version as the protocol's version number.
+      minVersion: PINNED_TLS_VERSION_NUMBER,
+      maxVersion: PINNED_TLS_VERSION_NUMBER,
+      ecdhCurve: pinnedGroups(),
       checkServerIdentity: (host, cert) => {
         checked = true;
         rejection = check(host, cert);

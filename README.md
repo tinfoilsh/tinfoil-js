@@ -4,7 +4,7 @@
 [![NPM version](https://img.shields.io/npm/v/tinfoil.svg)](https://npmjs.org/package/tinfoil)
 [![Documentation](https://img.shields.io/badge/docs-tinfoil.sh-blue)](https://docs.tinfoil.sh/sdk/javascript-sdk)
 
-A TypeScript client for verifiably private AI inference with Tinfoil. It wraps the [OpenAI Node client](https://github.com/openai/openai-node) with the same API. A client verifies the enclave's attestation before it is returned, and every request it sends is bound to the verified enclave: on Node and Bun the TLS connection is pinned to the attested key, and in browsers the request body is encrypted to the attested key with [EHBP](https://docs.tinfoil.sh/resources/ehbp), so only the verified enclave can read it. Works in Node (22.23.4+, 24.22.1+, or 26.12.1+), browsers, Electron, and Bun (1.4.0+ for the pinned TLS connection; see below), and supports the [Vercel AI SDK](https://sdk.vercel.ai/).
+A TypeScript client for verifiably private AI inference with Tinfoil. It wraps the [OpenAI Node client](https://github.com/openai/openai-node) with the same API. A client verifies the enclave's attestation before it is returned, and every request it sends is bound to the verified enclave: on Node and Bun the TLS connection is pinned to the attested key, and in browsers the request body is encrypted to the attested key with [EHBP](https://docs.tinfoil.sh/resources/ehbp), so only the verified enclave can read it. Works in Node (22.23.4+, 24.22.1+, or 26.12.1+), browsers, Electron, Bun (1.4.0+ for the pinned TLS connection; see below), and Deno (2.9.0+ for the pinned TLS connection), and supports the [Vercel AI SDK](https://sdk.vercel.ai/).
 
 ## Installation
 
@@ -74,8 +74,19 @@ The router's trust is fixed to its repository, and the gateway client takes opti
 
 | Platform | Default `transport` | `{ kind: "tls" }` |
 |---|---|---|
-| Node; Bun 1.4.0 or later; Deno 2.8.0 or later | TLS | accepted |
-| Browsers; Bun before 1.4.0; Deno before 2.8.0 | EHBP | a `ConfigurationError`, since the platform can't pin the connection |
+| Node with OpenSSL 3.5 or later (as every supported Node bundles); Bun 1.4.0 or later; Deno 2.9.0 or later | TLS | accepted |
+| Browsers; Bun before 1.4.0; Deno before 2.9.0 | EHBP | a `ConfigurationError`, since the platform can't pin the connection |
+| Node linked against an OpenSSL older than 3.5 | EHBP | a `ConfigurationError`, since its TLS library lacks the hybrid key exchange that a pinned connection requires (see below) |
+
+A pinned connection, under the TLS transport or as a WebSocket, offers TLS 1.3 only, and only the hybrid post-quantum key exchange groups `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, in that order, leaving out those that the runtime's TLS library lacks. Against a server that doesn't accept TLS 1.3 with one of these groups, the handshake fails before anything is sent: a request rejects with a `NetworkError`, and a WebSocket reports the failure through its `error` event. The settings are the connection's own: the client doesn't change Node's process-wide TLS defaults, such as `tls.DEFAULT_MIN_VERSION`, and a weaker default that the application sets doesn't apply to a pinned connection. Every other connection, such as the attestation fetch, router discovery, the gateway catalog and EHBP requests, keeps the runtime's default TLS settings: those connections carry public data that is verified by signature, or bodies that EHBP seals.
+
+| Runtime | Pinned connections |
+|---|---|
+| Node 22.23.4+, 24.22.1+ or 26.12.1+, with its bundled OpenSSL 3.5 or later | TLS 1.3 with the three hybrid groups |
+| Node linked against an OpenSSL older than 3.5, which lacks ML-KEM | no pinned connections: the default transport is EHBP, and `transport: { kind: "tls" }` and `createWebSocket` are a `ConfigurationError` |
+| Bun 1.4.0+ (BoringSSL; pinned WebSockets from 1.4.4) | TLS 1.3 with `X25519MLKEM768`, the one hybrid group that BoringSSL implements |
+| Deno 2.9.0+ | TLS 1.3 only, but the groups can't be restricted: Deno applies the TLS version and ignores the group setting, so a pinned connection offers Deno's default groups, which include `X25519MLKEM768` but also classical groups, and a server that accepts only classical groups is still reached |
+| Browsers | not applicable: a browser can't pin a connection, so it uses EHBP |
 
 The trust, the policy and the options are checked before any network I/O: an invalid value, or an unknown `kind`, is a `ConfigurationError`.
 
@@ -124,12 +135,12 @@ Browsers use the EHBP transport, the default and the only one available there. T
 
 Bun pins the TLS connection from Bun 1.4.0, the first release whose `fetch` checks the server certificate before it sends the request; on an older Bun the default transport is EHBP and `transport: { kind: "tls" }` is refused with a `ConfigurationError`. `createWebSocket` needs Bun 1.4.4 or later, the first release whose WebSocket runs the certificate check at all, and is refused on an older Bun before anything is sent. Bun's WebSocket takes none of the `ws` client's settings, so a non-empty `wsOptions` is a `ConfigurationError` there. `pinnedWebSocketOptions` and `createRealtimeWebSocket` hand settings to the `ws` library, which Bun replaces with its own WebSocket, so they are available on Node only.
 
-Deno pins the TLS connection from Deno 2.8.0, the first release whose Node compatibility layer runs the certificate check for both requests and WebSockets; on an older Deno the default transport is EHBP, and `transport: { kind: "tls" }` and `createWebSocket` are refused with a `ConfigurationError`.
+Deno pins the TLS connection from Deno 2.9.0, the first release of the 2.9 LTS line, which the SDK supports for pinned connections: its Node compatibility layer runs the certificate check for both requests and WebSockets, and applies the TLS version that a connection asks for. On an older Deno the default transport is EHBP, and `transport: { kind: "tls" }` and `createWebSocket` are refused with a `ConfigurationError`.
 
 **WebSockets from the `openai` package aren't pinned.** The `openai` package's WebSocket classes (`ResponsesWS`, `LiveWS` and its sideband and forks, `OpenAIRealtimeWS`, `OpenAIRealtimeWebSocket` and `OpenAIRealtimeTranslationWS`) take an OpenAI client and open their own WebSocket. Given a Tinfoil client, they connect to its base URL with its API key or bearer token, but without the TLS pin, so the connection isn't bound to the verified enclave. With an enclave or router client:
 
 - For a realtime session, use `createRealtimeWebSocket` instead of `OpenAIRealtimeWS`. It always connects to the verified enclave, even when the client sends its requests through an EHBP proxy.
-- For a WebSocket that you drive yourself, `createWebSocket` opens a raw pinned WebSocket to a path on the verified enclave. Pass the handshake's headers, such as `Authorization` or `Origin`, in its `headers` option and its subprotocols in `protocols`. Its `wsOptions` (and those of `createRealtimeWebSocket`) take the `ws` client's other settings, such as `perMessageDeflate` or `maxPayload`; a setting that the pinned connection owns (`headers`, `origin`, `auth`, `protocol`, `finishRequest`, and those that choose the peer or check its certificate, such as `agent` or `ca`) is a `ConfigurationError` that names it, raised before anything is sent.
+- For a WebSocket that you drive yourself, `createWebSocket` opens a raw pinned WebSocket to a path on the verified enclave. Pass the handshake's headers, such as `Authorization` or `Origin`, in its `headers` option and its subprotocols in `protocols`. Its `wsOptions` (and those of `createRealtimeWebSocket`) take the `ws` client's other settings, such as `perMessageDeflate` or `maxPayload`; a setting that the pinned connection owns (`headers`, `origin`, `auth`, `protocol`, `finishRequest`, those that choose the peer or check its certificate, such as `agent` or `ca`, and those that set the TLS version, the key exchange groups or the TLS context: `minVersion`, `maxVersion`, `ecdhCurve`, `secureProtocol`, `secureOptions` and `secureContext`) is a `ConfigurationError` that names it, raised before anything is sent.
 - `ResponsesWS`, `LiveWS` and its sideband and forks, and `OpenAIRealtimeTranslationWS` have no Tinfoil replacement. On Node, pass them the pinned settings, for example `new ResponsesWS(client, await pinnedWebSocketOptions(client.httpClient))`. That pins the connection only when the HTTP client has no EHBP proxy, because the class connects to the client's base URL: then it connects to the enclave itself over `wss://`. Behind a proxy, the pinned handshake fails, because the proxy doesn't hold the enclave's key, and over an `http://` proxy there is no TLS to pin at all.
 
 `OpenAIRealtimeWebSocket` uses the runtime's built-in WebSocket and can't be pinned. The gateway client offers no pinned WebSocket, so don't give it to any of these classes.

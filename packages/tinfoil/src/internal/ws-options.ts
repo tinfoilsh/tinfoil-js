@@ -14,6 +14,7 @@ import { isBun, type RuntimeGlobals } from "./platform.js";
 export type WsOptionsCaller = "createWebSocket" | "createRealtimeWebSocket";
 
 const PINNED = "the SDK sets it so that the connection is pinned to the attested key";
+const TLS13 = "the SDK requires TLS 1.3 with a hybrid post-quantum key exchange on a pinned connection, and sets the TLS version and the key exchange groups itself";
 
 /**
  * Why each reserved setting is refused, and what to use instead. The record
@@ -31,6 +32,12 @@ const RESERVED_WS_OPTIONS = {
   checkServerIdentity: () => PINNED,
   rejectUnauthorized: () => PINNED,
   ca: () => PINNED,
+  minVersion: () => TLS13,
+  maxVersion: () => TLS13,
+  ecdhCurve: () => TLS13,
+  secureProtocol: () => TLS13,
+  secureOptions: () => TLS13,
+  secureContext: () => TLS13,
   finishRequest: () => "it would hand over the handshake request, whose headers the SDK sets",
   auth: (caller) =>
     caller === "createWebSocket"
