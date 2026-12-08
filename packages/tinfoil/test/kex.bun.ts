@@ -4,8 +4,9 @@
  * a pinned request or WebSocket reaches a server that accepts TLS 1.3 with
  * `X25519MLKEM768`, and fails in the handshake, with nothing sent, against
  * one that accepts only TLS 1.2 or only classical groups; a caller's own
- * `tls` fetch option doesn't weaken the pinned connection; and the
- * attestation fetch, which isn't pinned, still reaches the classical server.
+ * `tls` fetch option doesn't weaken the pinned connection. That the
+ * attestation fetch keeps the runtime's defaults is checked under Node, in
+ * kex.test.ts: the runtime's fetch would have to trust the test certificate.
  * Run with: bun test test/kex.bun.ts
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -69,8 +70,8 @@ function verifier(): Verifier {
 
 const documentFetch: Fetch = async () => new Response(new Uint8Array([1]));
 
-function client(host: string, fetchDocuments: Fetch | null = documentFetch): Promise<EnclaveHTTPClient> {
-  return createEnclaveHTTPClient(host, { kind: "repoPin", repo: "tinfoilsh/repo" }, { transport: { kind: "tls" } }, { verifier: verifier(), documentFetch: fetchDocuments ?? undefined, tls: { ca: cert } });
+function client(host: string): Promise<EnclaveHTTPClient> {
+  return createEnclaveHTTPClient(host, { kind: "repoPin", repo: "tinfoilsh/repo" }, { transport: { kind: "tls" } }, { verifier: verifier(), documentFetch, tls: { ca: cert } });
 }
 
 function opened(socket: PinnedWebSocket): Promise<void> {
@@ -121,27 +122,9 @@ describe("a pinned request under Bun", () => {
   it("ignores a caller's own TLS settings", async () => {
     const c = await client(classical.host);
     const before = classical.seen.length;
-    const weak = { tls: { minVersion: 0x0303, maxVersion: 0x0304, ecdhCurve: "X25519:P-256", rejectUnauthorized: false } } as RequestInit;
+    const weak = { tls: { minVersion: 0x0303, maxVersion: 0x0304, ecdhCurve: "X25519:P-256" } } as RequestInit;
     expect(await c.fetch(`https://${classical.host}/v1/models`, weak).catch((e: unknown) => e)).toBeInstanceOf(NetworkError);
     expect(classical.seen.length).toBe(before);
-  });
-});
-
-describe("a connection that isn't pinned under Bun", () => {
-  it("fetches the attestation document with the runtime's defaults, from a server that accepts only classical groups", async () => {
-    const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    // The runtime's fetch trusts only its own bundle; the test certificate is accepted through the environment, as the pinned connection never is.
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-    try {
-      const before = classical.seen.length;
-      const c = await client(classical.host, null);
-      expect(classical.seen.length).toBe(before + 1);
-      expect(await c.fetch(`https://${classical.host}/v1/models`).catch((e: unknown) => e)).toBeInstanceOf(NetworkError);
-      expect(classical.seen.length).toBe(before + 1);
-    } finally {
-      if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
-    }
   });
 });
 

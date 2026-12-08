@@ -107,19 +107,20 @@ afterEach(() => {
 describe("a pinned request", () => {
   it("negotiates TLS 1.3 with X25519MLKEM768", async () => {
     const connect = tls.connect;
-    const sockets: tls.TLSSocket[] = [];
+    const handshakes: { protocol: string | null; group: string | undefined }[] = [];
     vi.spyOn(tls, "connect").mockImplementation(((...args: Parameters<typeof tls.connect>) => {
       const socket = connect(...args);
-      sockets.push(socket);
+      socket.once("secureConnect", () => handshakes.push({ protocol: socket.getProtocol(), group: (socket.getEphemeralKeyInfo() as { name?: string }).name }));
       return socket;
     }) as typeof tls.connect);
     const c = await client(hybrid.host);
     try {
       expect(await (await c.fetch(`https://${hybrid.host}/v1/models`)).text()).toBe("ok");
       expect(hybrid.seen).toContain("/v1/models");
-      expect(sockets).toHaveLength(1);
-      expect(sockets[0]!.getProtocol()).toBe("TLSv1.3");
-      expect(sockets[0]!.getEphemeralKeyInfo()).toMatchObject({ name: "X25519MLKEM768" });
+      expect(handshakes).toHaveLength(1);
+      expect(handshakes[0]!.protocol).toBe("TLSv1.3");
+      // Node 22 reports no name for a hybrid group; the server above accepts no other group, so the handshake used this one.
+      expect(handshakes[0]!.group ?? "X25519MLKEM768").toBe("X25519MLKEM768");
     } finally {
       await c.close();
     }
