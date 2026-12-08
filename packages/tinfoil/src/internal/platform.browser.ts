@@ -24,8 +24,8 @@ export function isServerRuntime(_globals: RuntimeGlobals = globalThis as Runtime
   return false;
 }
 
-/** Never Deno in the browser build. */
-export function checkDenoPins(_globals: RuntimeGlobals = globalThis as RuntimeGlobals): void {}
+/** Never reached in the browser build, which pins no connection: {@link isServerRuntime} refuses first. */
+export function checkPinning(_globals: RuntimeGlobals = globalThis as RuntimeGlobals): void {}
 
 /** Never Bun in the browser build; the transports that tell Bun from Node are mapped to stubs here. */
 export function isBun(_globals: RuntimeGlobals = globalThis as RuntimeGlobals): boolean {

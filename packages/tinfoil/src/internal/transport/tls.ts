@@ -10,11 +10,18 @@
  * the pin through its fetch's TLS options, on a Bun new enough to run that
  * check before it sends. This module is for Node and Bun only; the browser
  * entry maps it to a stub.
+ *
+ * Every pinned connection offers TLS 1.3 only, and only the hybrid
+ * post-quantum key exchange groups that {@link pinnedGroups} names, so that
+ * a server that accepts neither fails the handshake with a
+ * {@link NetworkError} before the request is sent. The settings are the
+ * connection's own: the runtime's process-wide TLS defaults neither weaken
+ * them nor are changed by them.
  */
 import type { VerifiedFacts } from "@tinfoilsh/verifier";
 import { AttestationError, ConfigurationError, messageOf, NetworkError } from "../../errors.js";
 import type { Fetch } from "../../options.js";
-import { bunOlderThan, isBun, MIN_BUN_FOR_TLS_MODE, tlsUnavailableOnBun } from "../platform.js";
+import { bunOlderThan, isBun, MIN_BUN_FOR_TLS_MODE, PINNED_TLS_VERSION, PINNED_TLS_VERSION_NUMBER, pinnedGroups, tlsUnavailableOnBun } from "../platform.js";
 import { CERT_MISMATCH, isCertificateError } from "./pin-errors.js";
 import { identityCheck } from "./pin.js";
 import { noFollow, PeerLacksKeyError, shapeOf, signalOf, type BoundFetch, type Mode, type RequestShape } from "./transport.js";
@@ -73,7 +80,16 @@ async function nodePinnedFetch(key: string, options: TLSOptions): Promise<BoundF
   // runtime from pooling the connection at all.
   // Stated outright: left to its default, the runtime takes it from the
   // environment, and when it is off the result of the check is ignored.
-  const agent = new https.Agent({ keepAlive: true, ca, checkServerIdentity, rejectUnauthorized: true });
+  // The version and the groups are stated too, so that the process-wide defaults don't apply to them.
+  const agent = new https.Agent({
+    keepAlive: true,
+    ca,
+    checkServerIdentity,
+    rejectUnauthorized: true,
+    minVersion: PINNED_TLS_VERSION,
+    maxVersion: PINNED_TLS_VERSION,
+    ecdhCurve: pinnedGroups(),
+  });
   // An idle pooled connection must not keep the process alive; a reused one is referenced again.
   agent.on("free", (socket: import("node:net").Socket) => socket.unref());
 
@@ -190,13 +206,22 @@ async function bunPinnedFetch(key: string, options: TLSOptions): Promise<BoundFe
   const old = bunOlderThan(MIN_BUN_FOR_TLS_MODE);
   if (old !== undefined) throw new ConfigurationError(tlsUnavailableOnBun(old));
   const checkServerIdentity = await identityCheck(key);
+  // Bun's fetch takes the TLS version as the protocol's version number.
+  const tls = {
+    ca: options.ca,
+    checkServerIdentity,
+    rejectUnauthorized: true,
+    minVersion: PINNED_TLS_VERSION_NUMBER,
+    maxVersion: PINNED_TLS_VERSION_NUMBER,
+    ecdhCurve: pinnedGroups(),
+  };
   const fetchImpl: Fetch = async (input, init) => {
     // The transport validates this too, but the bound fetch can be used alone.
     checkTLS(shapeOf(input, init));
     const redirect = noFollow(init?.redirect ?? (input instanceof Request ? input.redirect : undefined));
     try {
-      // `tls` is the runtime's own fetch option for the connection's TLS settings.
-      return await fetch(input, { ...init, redirect, tls: { ca: options.ca, checkServerIdentity, rejectUnauthorized: true } } as RequestInit);
+      // `tls` is the runtime's own fetch option for the connection's TLS settings; a caller's is replaced whole.
+      return await fetch(input, { ...init, redirect, tls } as RequestInit);
     } catch (err) {
       if (messageOf(err).includes(CERT_MISMATCH)) throw new PeerLacksKeyError(CERT_MISMATCH, { cause: err });
       throw classify(err);

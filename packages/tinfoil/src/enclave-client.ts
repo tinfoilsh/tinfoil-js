@@ -49,11 +49,16 @@ export interface ResolvedTransport {
  * @internal `transport` after checking the values that its variant carries,
  * or the platform's default for undefined: pinned connections where the
  * runtime exposes them, sealed bodies in browsers. A transport that the
- * platform can't provide, or an unknown `kind`, is a
- * {@link ConfigurationError}.
+ * platform can't provide, whether chosen or the default, or an unknown
+ * `kind`, is a {@link ConfigurationError}.
  */
 export function resolveTransport(transport: Transport | undefined, globals?: RuntimeGlobals): ResolvedTransport {
-  if (transport === undefined) return { mode: defaultTransportMode(globals), proxyURL: "" };
+  if (transport === undefined) {
+    const mode = defaultTransportMode(globals);
+    // The default is checked as an explicit choice is: a runtime without the hybrid key exchange is refused, not switched to EHBP.
+    checkTransportMode(mode, globals);
+    return { mode, proxyURL: "" };
+  }
   if (typeof transport !== "object" || transport === null) throw new ConfigurationError("transport must be an object with a kind");
   switch (transport.kind) {
     case "tls":

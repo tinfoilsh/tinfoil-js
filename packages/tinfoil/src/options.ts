@@ -25,7 +25,9 @@ export type Fetch = (...args: Parameters<typeof globalThis.fetch>) => ReturnType
  * later, which check a connection before they send over it, and
  * `{ kind: "ehbp" }` in browsers and on an older Bun or Deno. `{ kind: "tls" }`
  * is a {@link ConfigurationError} where the platform can't pin a connection,
- * and so is an unknown `kind`.
+ * and so is an unknown `kind`. In a runtime whose TLS library lacks the
+ * hybrid key exchange that {@link TLS} requires, the default is a
+ * {@link ConfigurationError} too, rather than a quiet switch to EHBP.
  */
 export type Transport = TLS | EHBP;
 
@@ -33,6 +35,20 @@ export type Transport = TLS | EHBP;
  * Pins each connection to the attested TLS key. It protects the whole
  * request and response, and needs a direct connection to the enclave, so it
  * takes no URL: requests go to the enclave's own HTTPS origin.
+ *
+ * Each pinned connection offers TLS 1.3 only, and only the hybrid
+ * post-quantum key exchange groups `X25519MLKEM768`, `SecP256r1MLKEM768`
+ * and `SecP384r1MLKEM1024`, in that order, leaving out those that the
+ * runtime's TLS library lacks (Bun offers only `X25519MLKEM768`). A server
+ * that accepts neither fails the handshake with a {@link NetworkError}
+ * before the request is sent. A runtime whose TLS library lacks
+ * `X25519MLKEM768`, such as a Node linked against an OpenSSL older than
+ * 3.5, can't use this transport: a client that would use it, by choice or
+ * by default, is a {@link ConfigurationError} at construction. Deno's TLS
+ * stack ignores these settings, so on Deno the connection uses Deno's
+ * default TLS settings instead. The settings are the connection's own: the
+ * client doesn't change the process-wide TLS defaults, and a weaker default
+ * doesn't apply to a pinned connection.
  */
 export interface TLS {
   readonly kind: "tls";
@@ -231,10 +247,10 @@ export interface CallOptions {
 /**
  * The `ws` client settings that a pinned connection owns, so that a caller
  * that sets one gets a {@link ConfigurationError}: those that choose the
- * peer, check its certificate, or shape the handshake's headers (`headers`
- * itself, `origin` and `auth`, which become headers, and `finishRequest`,
- * which hands the caller the request), and `protocol`, the request's URL
- * scheme.
+ * peer, check its certificate, set the TLS version, the key exchange groups
+ * or the TLS context, or shape the handshake's headers (`headers` itself,
+ * `origin` and `auth`, which become headers, and `finishRequest`, which
+ * hands the caller the request), and `protocol`, the request's URL scheme.
  */
 export type ReservedWsOption =
   | "agent"
@@ -247,6 +263,12 @@ export type ReservedWsOption =
   | "checkServerIdentity"
   | "rejectUnauthorized"
   | "ca"
+  | "minVersion"
+  | "maxVersion"
+  | "ecdhCurve"
+  | "secureProtocol"
+  | "secureOptions"
+  | "secureContext"
   | "auth"
   | "headers"
   | "origin"
@@ -265,8 +287,11 @@ export interface WebSocketOptions {
   /**
    * Settings for the `ws` client on Node, such as `perMessageDeflate` or
    * `maxPayload`. A setting that would change which peer is connected to,
-   * how its certificate is checked, or the handshake's headers (`headers`,
-   * `origin`, `auth` and `finishRequest`), or `protocol`, is a
+   * how its certificate is checked, the TLS version or key exchange groups
+   * that the connection offers (`minVersion`, `maxVersion`, `ecdhCurve`,
+   * `secureProtocol`, `secureOptions` and `secureContext`), or the
+   * handshake's headers (`headers`, `origin`, `auth` and `finishRequest`),
+   * or `protocol`, is a
    * {@link ConfigurationError}, raised before anything is sent: the
    * handshake's headers, `Origin` and `Authorization` included, come from the
    * top-level `headers`, and its subprotocols from `protocols`. Bun's
@@ -344,7 +369,9 @@ export interface EnclaveOptions {
    * before they send over it, and `{ kind: "ehbp" }` in browsers and on an
    * older Bun or Deno. `{ kind: "tls" }` is a {@link ConfigurationError}
    * where the platform can't pin a connection: in a browser, and on a Bun
-   * older than 1.4.0 or a Deno older than 2.8.0.
+   * older than 1.4.0 or a Deno older than 2.8.0. It is one too, as is the
+   * default, where the runtime's TLS library lacks the hybrid key exchange
+   * that {@link TLS} requires.
    */
   readonly transport?: Transport;
   /**
@@ -376,7 +403,9 @@ export interface RouterOptions {
    * before they send over it, and `{ kind: "ehbp" }` in browsers and on an
    * older Bun or Deno. `{ kind: "tls" }` is a {@link ConfigurationError}
    * where the platform can't pin a connection: in a browser, and on a Bun
-   * older than 1.4.0 or a Deno older than 2.8.0.
+   * older than 1.4.0 or a Deno older than 2.8.0. It is one too, as is the
+   * default, where the runtime's TLS library lacks the hybrid key exchange
+   * that {@link TLS} requires.
    */
   readonly transport?: Transport;
   /**

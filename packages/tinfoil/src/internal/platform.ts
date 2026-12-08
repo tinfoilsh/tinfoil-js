@@ -117,11 +117,79 @@ export function checkTransportMode(mode: TransportMode, globals: RuntimeGlobals 
   if (!isServerRuntime(globals)) throw new ConfigurationError(TLS_UNAVAILABLE_IN_BROWSERS);
   const old = bunOlderThan(MIN_BUN_FOR_TLS_MODE, globals);
   if (old !== undefined) throw new ConfigurationError(tlsUnavailableOnBun(old));
-  checkDenoPins(globals);
+  checkPinning(globals);
 }
 
-/** Rejects a Deno older than {@link MIN_DENO_FOR_TLS_MODE}, which pins no connection. */
-export function checkDenoPins(globals: RuntimeGlobals = globalThis as RuntimeGlobals): void {
+/**
+ * Rejects a runtime that can't open a pinned connection as one must be
+ * opened: a Deno older than {@link MIN_DENO_FOR_TLS_MODE}, which pins no
+ * connection, and a TLS library without the hybrid key exchange that
+ * {@link pinnedGroups} requires.
+ */
+export function checkPinning(globals: RuntimeGlobals = globalThis as RuntimeGlobals): void {
   const old = denoOlderThan(MIN_DENO_FOR_TLS_MODE, globals);
   if (old !== undefined) throw new ConfigurationError(pinningUnavailableOnDeno(old));
+  pinnedGroups();
+}
+
+/**
+ * The hybrid post-quantum key exchange groups that a pinned connection
+ * offers, in order of preference. The first is required; the others are
+ * offered where the runtime's TLS library implements them (Bun's BoringSSL
+ * implements only the first).
+ */
+export const HYBRID_GROUPS = ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"] as const;
+
+/** The start of the error that refuses a runtime without the hybrid key exchange. */
+const NO_HYBRID_KEX = "a pinned connection requires TLS 1.3 with the hybrid post-quantum key exchange " + HYBRID_GROUPS[0];
+
+/** The TLS version that a pinned connection offers and accepts, and no other. */
+export const PINNED_TLS_VERSION = "TLSv1.3";
+
+/** {@link PINNED_TLS_VERSION} as Bun's own fetch and WebSocket take it: the protocol's version number. */
+export const PINNED_TLS_VERSION_NUMBER = 0x0304;
+
+/** The part of `node:tls` that tells which key exchange groups the runtime's TLS library implements. */
+export interface TLSLibrary {
+  createSecureContext(options: { ecdhCurve: string }): unknown;
+}
+
+/**
+ * The `ecdhCurve` setting of a pinned connection: the {@link HYBRID_GROUPS}
+ * that the runtime's TLS library implements, separated by colons, and no
+ * group that is not hybrid, so that a server without a hybrid group fails
+ * the handshake rather than falling back to a classical one. A library
+ * without `X25519MLKEM768`, such as a Node linked against an OpenSSL older
+ * than 3.5, is a {@link ConfigurationError}.
+ *
+ * Deno's TLS stack accepts any group name and ignores the setting, and
+ * the TLS version too, so on Deno the connection uses Deno's default TLS
+ * settings, which may include TLS 1.2 and classical groups.
+ */
+export function pinnedGroups(tls: TLSLibrary | undefined = runtimeTLS()): string {
+  if (tls === undefined) throw new ConfigurationError(`${NO_HYBRID_KEX}: the runtime has no node:tls module to configure the connection with`);
+  const groups = HYBRID_GROUPS.filter((group) => {
+    try {
+      tls.createSecureContext({ ecdhCurve: group });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  if (groups[0] !== HYBRID_GROUPS[0]) throw new ConfigurationError(`${NO_HYBRID_KEX}: the runtime's TLS library (${tlsLibraryName()}) doesn't implement ${HYBRID_GROUPS[0]}; use a Node built with OpenSSL 3.5 or later, or the EHBP transport ({ kind: "ehbp" }), which seals request and response bodies to the enclave's key instead`);
+  return groups.join(":");
+}
+
+/** The runtime's own `node:tls`, loaded without an import so that this module stays loadable where there is none. */
+function runtimeTLS(): TLSLibrary | undefined {
+  const process = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+  return process?.getBuiltinModule?.("node:tls") as TLSLibrary | undefined;
+}
+
+/** The runtime's TLS library and its version, as the runtime reports them. */
+function tlsLibraryName(): string {
+  const versions = (globalThis as { process?: { versions?: Record<string, string | undefined> } }).process?.versions;
+  if (versions?.boringssl !== undefined) return "BoringSSL";
+  if (versions?.openssl !== undefined) return `OpenSSL ${versions.openssl}`;
+  return "unknown";
 }
