@@ -9,7 +9,9 @@ import { AttestationError, ConfigurationError, NetworkError } from "../src/error
 import { createGatewayHTTPClient, DEFAULT_GATEWAY_URL, fetchCatalog, GatewayHTTPClient, type GatewayClientSeams } from "../src/gateway-client.js";
 import { OpenAIClient } from "../src/openai-client.js";
 import type { Catalog, Fetch, GatewayOptions } from "../src/options.js";
-import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, UsageError, type Verifier } from "../../verifier/src/index.js";
+import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, SEV_SNP_REPORT_V1_FORMAT, UsageError, VerificationError, Verifier } from "../../verifier/src/index.js";
+import { FORMAT_V2, FORMAT_V3 } from "../../verifier/src/document/collateral/collateral.js";
+import { buildDocument } from "../../verifier/test/helpers/builder.js";
 import { startEhbpServer, type EhbpServer } from "./helpers/ehbp-server.js";
 import { recordingFetch } from "./helpers/network.js";
 import { expectWithOptionsRefusesTransportOptions } from "./helpers/transport-options.js";
@@ -268,6 +270,53 @@ describe("GatewayHTTPClient", () => {
     }
     expect(checked).toEqual([gateway.publicKeyHex]);
     expect(() => new (GatewayHTTPClient as any)(Symbol("x"))).toThrow(ConfigurationError);
+  });
+});
+
+describe("GatewayHTTPClient verifying a pinned model's replicas", () => {
+  /**
+   * Seams whose replicas serve a document with `collateralFormat` and no
+   * collateral entries, bound to the request's nonce, which the public
+   * registry's verifier appraises up to the collateral that it lacks.
+   */
+  function serving(collateralFormat: string): GatewayClientSeams & { calls: string[] } {
+    return seams({
+      documentFetch: async (input) => {
+        const nonce = Uint8Array.from(Buffer.from(new URL(String(input)).searchParams.get("nonce")!, "hex"));
+        const doc = await buildDocument({ nonce, collateralFormat }, () => ({ format: SEV_SNP_REPORT_V1_FORMAT, report: new TextEncoder().encode("quote") }));
+        return new Response(doc.bytes.slice(), { headers: { "content-type": "application/octet-stream" } });
+      },
+    });
+  }
+
+  async function failure(collateralFormat: string): Promise<{ err: unknown; sent: boolean }> {
+    const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { ...serving(collateralFormat), verifier: await Verifier.create() });
+    const seen = gateway.seen.length;
+    const err = await client
+      .fetch(`${API_URL}chat/completions`, { method: "POST", body: '{"model":"test-model"}', headers: { "content-type": "application/json" } })
+      .then(() => undefined, (e: unknown) => e);
+    return { err, sent: gateway.seen.length !== seen };
+  }
+
+  it("refuses a replica that attests through a registry project named like the pinned repository, before the body is sent", async () => {
+    const { err, sent } = await failure(FORMAT_V3);
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(sent).toBe(false);
+    const cause = (err as AttestationError).cause;
+    expect(cause).toBeInstanceOf(VerificationError);
+    expect((cause as VerificationError).layer).toBe("provenance");
+    expect((cause as Error).message).toMatch(/only a GitHub repository is pinned/);
+  });
+
+  it("appraises a replica that attests through the pinned repository against that repository", async () => {
+    // The document carries no code entry, so it fails, but past the namespace check, at the repository's missing collateral.
+    const { err, sent } = await failure(FORMAT_V2);
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(sent).toBe(false);
+    const cause = (err as AttestationError).cause as VerificationError;
+    expect(cause).toBeInstanceOf(VerificationError);
+    expect(cause.layer).toBe("provenance");
+    expect(cause.message).not.toMatch(/is pinned/);
   });
 });
 
