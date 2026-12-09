@@ -16,7 +16,7 @@ import { checkEHBP, ehbpMode } from "../src/internal/transport/ehbp.js";
 import { ENCLAVE_URL_HEADER, withEnclaveURL } from "../src/internal/transport/header.js";
 import { withReplay } from "../src/internal/transport/replay.js";
 import { isKeyRejection, KeyedTransport, KeyRejectionError, PeerLacksKeyError, shapeOf } from "../src/internal/transport/transport.js";
-import { KEY_X25519_HPKE_V1_FORMAT, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
+import { KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
 import { paced, startEhbpServer, type EhbpServer, type Reply } from "./helpers/ehbp-server.js";
 import { verifiedReport } from "./helpers/report.js";
 
@@ -100,7 +100,9 @@ describe("ehbpMode", () => {
     for (const format of [KEY_X25519_HPKE_V1_FORMAT, "https://example.com/key/other-hpke/v1"]) {
       const facts = verification(server.publicKeyHex);
       const pq = { ...facts, cryptoMaterial: [...facts.cryptoMaterial, { id: "hpke-pq", format, data: server.publicKeyHex }] } as unknown as VerifiedFacts;
-      await expect(mode.bind(pq), format).rejects.toThrow(/^attestation error: HPKE public key "hpke-pq" has format .*, want "https:\/\/tinfoil\.sh\/key\/mlkem768-x25519-hpke\/v1"$/);
+      await expect(mode.bind(pq), format).rejects.toThrow(
+        `attestation error: HPKE public key "hpke-pq" has format ${JSON.stringify(format)}, want ${JSON.stringify(KEY_MLKEM768_X25519_HPKE_V1_FORMAT)}`,
+      );
     }
     await expect(mode.bind(verification("zz"))).rejects.toBeInstanceOf(AttestationError);
     await expect(mode.bind(verification("ab".repeat(16)))).rejects.toThrow(/failed to parse HPKE public key/);
