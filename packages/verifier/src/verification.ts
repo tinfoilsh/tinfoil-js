@@ -1,5 +1,6 @@
 import {
   CRYPTO_MATERIAL_ID_HPKE,
+  CRYPTO_MATERIAL_ID_HPKE_PQ,
   CRYPTO_MATERIAL_ID_TLS,
   KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
   KEY_SPKI_FP_SHA256_V1_FORMAT,
@@ -246,6 +247,16 @@ export class VerifiedFacts {
   }
 
   /**
+   * The endorsed `hpke-pq` key in lowercase hex: a 1216-byte
+   * MLKEM768-X25519 key, which a client that implements MLKEM768-X25519
+   * prefers to {@link hpkePublicKey}. Undefined if the document endorses
+   * none in the {@link KEY_MLKEM768_X25519_HPKE_V1_FORMAT} format.
+   */
+  get hpkePQPublicKey(): string | undefined {
+    return hpkePQKeyItem(this.cryptoMaterial)?.data;
+  }
+
+  /**
    * The facts as the `verified_facts` object of the report's JSON form, the
    * form that every Tinfoil SDK exports, so that `JSON.stringify(facts)`
    * writes it: snake_case members, registers and digests as lowercase hex,
@@ -297,6 +308,11 @@ const HPKE_KEY_FORMATS: readonly string[] = [KEY_X25519_HPKE_V1_FORMAT, KEY_MLKE
 /** @internal The `hpke` item of `items` when its key is in a known HPKE key format, or undefined. */
 export function hpkeKeyItem(items: readonly CryptoMaterialItem[]): CryptoMaterialItem | undefined {
   return items.find((i) => i.id === CRYPTO_MATERIAL_ID_HPKE && HPKE_KEY_FORMATS.includes(i.format));
+}
+
+/** @internal The `hpke-pq` item of `items` when its key is in the MLKEM768-X25519 format, or undefined. */
+export function hpkePQKeyItem(items: readonly CryptoMaterialItem[]): CryptoMaterialItem | undefined {
+  return items.find((i) => i.id === CRYPTO_MATERIAL_ID_HPKE_PQ && i.format === KEY_MLKEM768_X25519_HPKE_V1_FORMAT);
 }
 
 /** @internal Freezes a plain object or array and everything reachable through it; byte views and dates are left as they are. */

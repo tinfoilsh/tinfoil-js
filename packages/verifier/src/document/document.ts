@@ -54,6 +54,8 @@ const KEY_FORMAT_SIZES: ReadonlyMap<string, number> = new Map([
 // Conventional crypto-material identifiers.
 export const CRYPTO_MATERIAL_ID_TLS = "tls";
 export const CRYPTO_MATERIAL_ID_HPKE = "hpke";
+/** The optional item that holds a second HPKE key, in the MLKEM768-X25519 format only. */
+export const CRYPTO_MATERIAL_ID_HPKE_PQ = "hpke-pq";
 
 /** Required challenge nonce size in bytes. */
 export const NONCE_SIZE = 32;

@@ -68,6 +68,7 @@ export { UsageError, VerificationError, VerifyError, type Layer } from "./errors
 export {
   ATTESTATION_V3_FORMAT,
   CRYPTO_MATERIAL_ID_HPKE,
+  CRYPTO_MATERIAL_ID_HPKE_PQ,
   CRYPTO_MATERIAL_ID_TLS,
   CRYPTO_MATERIAL_V1_FORMAT,
   DEVICE_EVIDENCE_V1_FORMAT,

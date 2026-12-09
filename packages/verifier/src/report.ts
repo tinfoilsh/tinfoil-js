@@ -18,6 +18,7 @@ import {
   cryptoMaterialData,
   freezeDeep,
   hpkeKeyItem,
+  hpkePQKeyItem,
   measurementJSON,
   rfc3339,
   stringJSON,
@@ -74,6 +75,8 @@ export interface MeasuredFacts {
   readonly tlsPublicKeyFP?: string;
   /** The lowercase-hex SHA-256 of the HPKE public key's bytes that the document endorses, in either HPKE key format, if any; never the key itself. */
   readonly hpkePublicKeyFP?: string;
+  /** The lowercase-hex SHA-256 of the MLKEM768-X25519 key's bytes that the document's `hpke-pq` item endorses, if any; never the key itself. */
+  readonly hpkePQPublicKeyFP?: string;
 }
 
 /** The reference values that the provenance step accepted: what the enclave should be running. */
@@ -140,6 +143,8 @@ export interface MeasuredFactsJSON {
   readonly tls_public_key_fp?: string;
   /** Unverified: only what the document claims. */
   readonly hpke_public_key_fp?: string;
+  /** Unverified: only what the document claims. */
+  readonly hpke_pq_public_key_fp?: string;
 }
 
 /** The `expected` object of the report's JSON form. */
@@ -341,6 +346,7 @@ function copyMeasured(m: MeasuredFacts): MeasuredFacts {
     ...(m.cpu === undefined ? {} : { cpu: { measurement: cloneMeasurement(m.cpu.measurement) } }),
     ...(m.tlsPublicKeyFP === undefined ? {} : { tlsPublicKeyFP: m.tlsPublicKeyFP }),
     ...(m.hpkePublicKeyFP === undefined ? {} : { hpkePublicKeyFP: m.hpkePublicKeyFP }),
+    ...(m.hpkePQPublicKeyFP === undefined ? {} : { hpkePQPublicKeyFP: m.hpkePQPublicKeyFP }),
   };
 }
 
@@ -368,6 +374,7 @@ function partialJSON(p: PartialFacts): PartialFactsJSON {
             ...(m.cpu === undefined ? {} : { cpu_measurement: measurementJSON(m.cpu.measurement) }),
             ...stringJSON("tls_public_key_fp", m.tlsPublicKeyFP),
             ...stringJSON("hpke_public_key_fp", m.hpkePublicKeyFP),
+            ...stringJSON("hpke_pq_public_key_fp", m.hpkePQPublicKeyFP),
           },
         }),
   };
@@ -434,5 +441,8 @@ export async function measuredKeys(items: readonly CryptoMaterialItem[]): Promis
   const hpke = hpkeKeyItem(items)?.data;
   const fp = hpke === undefined ? undefined : await hpkePublicKeyFP(hpke);
   if (fp !== undefined) measured.hpkePublicKeyFP = fp;
+  const pq = hpkePQKeyItem(items)?.data;
+  const pqFP = pq === undefined ? undefined : await hpkePublicKeyFP(pq);
+  if (pqFP !== undefined) measured.hpkePQPublicKeyFP = pqFP;
   return measured;
 }

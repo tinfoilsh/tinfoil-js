@@ -12,6 +12,7 @@
  */
 import {
   CRYPTO_MATERIAL_ID_HPKE,
+  CRYPTO_MATERIAL_ID_HPKE_PQ,
   CRYPTO_MATERIAL_ID_TLS,
   KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
   KEY_SPKI_FP_SHA256_V1_FORMAT,
@@ -283,11 +284,17 @@ function isUsageErrorByName(err: unknown): boolean {
   return err instanceof Error && err.name === "UsageError";
 }
 
-/** Requires the keys a transport binds traffic to: the TLS key, and the HPKE key when the document endorses one. */
+/**
+ * Requires the keys that a transport binds traffic to: the TLS key, an
+ * `hpke` key, when the document endorses one, in either HPKE key format,
+ * and an `hpke-pq` key, when it endorses one, in the MLKEM768-X25519
+ * format. The EHBP transport requires the `hpke` key itself.
+ */
 function validateTransportKeys(v: VerifiedFacts): void {
   keyFormat(v, CRYPTO_MATERIAL_ID_TLS, [KEY_SPKI_FP_SHA256_V1_FORMAT]);
   if (v.tlsPublicKeyFP === undefined) throw new AttestationError(`document endorses no ${JSON.stringify(CRYPTO_MATERIAL_ID_TLS)} key`);
   keyFormat(v, CRYPTO_MATERIAL_ID_HPKE, [KEY_X25519_HPKE_V1_FORMAT, KEY_MLKEM768_X25519_HPKE_V1_FORMAT]);
+  keyFormat(v, CRYPTO_MATERIAL_ID_HPKE_PQ, [KEY_MLKEM768_X25519_HPKE_V1_FORMAT]);
 }
 
 /** Rejects an endorsed `id` key whose format is not one of `formats`. */

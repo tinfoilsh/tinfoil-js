@@ -86,6 +86,7 @@ function stubVerifier(material: { id: string; format: string; data: string }[], 
     tlsPublicKeyFP: material.find((m) => m.id === "tls" && m.format === KEY_SPKI_FP_SHA256_V1_FORMAT)?.data,
     hpkePublicKey: material.find((m) => m.id === "hpke" && HPKE_FORMATS.includes(m.format))?.data,
     hpkePublicKeyFormat: material.find((m) => m.id === "hpke" && HPKE_FORMATS.includes(m.format))?.format,
+    hpkePQPublicKey: material.find((m) => m.id === "hpke-pq" && m.format === KEY_MLKEM768_X25519_HPKE_V1_FORMAT)?.data,
     freshnessExpiresAt: new Date(expiresAt.getTime()),
   } as unknown as VerifiedFacts;
   return {
@@ -202,13 +203,15 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
     expect((malformedErr as Error).message).toMatch(/^attestation error: crypto_material item "hpke" has format ".*", want "https:\/\/tinfoil.sh\/key\/x25519-hpke\/v1" or "https:\/\/tinfoil.sh\/key\/mlkem768-x25519-hpke\/v1"$/);
   });
 
-  it("accepts a document that endorses no HPKE key and rejects a TLS key in another format", async () => {
+  it("accepts a document that endorses no HPKE key, with or without an hpke-pq key, and rejects a TLS key in another format", async () => {
     const later = new Date(golden.at.getTime() + 60_000);
-    const tlsOnly = stubVerifier([{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }], later);
     const { fetch } = serving([() => new Response(golden.document)]);
-    const v = (await (await Enclave.create(config({ fetch, verifier: tlsOnly }))).verify()).verifiedFacts;
-    expect(v.tlsPublicKeyFP).toBe("ab".repeat(32));
-    expect(v.hpkePublicKey).toBeUndefined();
+    const tls = { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) };
+    for (const material of [[tls], [tls, { id: "hpke-pq", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: "cd".repeat(1216) }]]) {
+      const v = (await (await Enclave.create(config({ fetch, verifier: stubVerifier(material, later) }))).verify()).verifiedFacts;
+      expect(v.tlsPublicKeyFP).toBe("ab".repeat(32));
+      expect(v.hpkePublicKey).toBeUndefined();
+    }
 
     const oddTls = stubVerifier([{ id: "tls", format: "https://example.com/other", data: "x" }], later);
     const err = await (await Enclave.create(config({ fetch, verifier: oddTls }))).verifyDocument(golden.document, golden.nonce).catch((e: unknown) => e);
@@ -216,7 +219,7 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
     expect((err as Error).message).toMatch(/crypto_material item "tls" has format "https:\/\/example.com\/other"/);
   });
 
-  it("accepts an HPKE key in either format, keeps an item under another id in an unknown format, and rejects an HPKE key in another format", async () => {
+  it("accepts an HPKE key in either format, beside an hpke-pq key or alone, keeps an item under another id in an unknown format, and rejects an HPKE key in another format", async () => {
     const later = new Date(golden.at.getTime() + 60_000);
     const tls = { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) };
     const extra = { id: "extra", format: "https://example.com/key/v9", data: "ef".repeat(7) };
@@ -228,6 +231,10 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
       expect(v.hpkePublicKeyFormat).toBe(format);
       expect(v.cryptoMaterial).toContainEqual(extra);
     }
+    const pq = { id: "hpke-pq", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: "ef".repeat(1216) };
+    const both = (await (await Enclave.create(config({ fetch, verifier: stubVerifier([tls, { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: "cd".repeat(32) }, pq], later) }))).verify()).verifiedFacts;
+    expect(both.hpkePQPublicKey).toBe(pq.data);
+    expect(both.cryptoMaterial).toContainEqual(pq);
 
     const other = stubVerifier([tls, { id: "hpke", format: "https://example.com/key/other-hpke/v1", data: "cd".repeat(32) }], later);
     const err = await (await Enclave.create(config({ fetch, verifier: other }))).verifyDocument(golden.document, golden.nonce).catch((e: unknown) => e);

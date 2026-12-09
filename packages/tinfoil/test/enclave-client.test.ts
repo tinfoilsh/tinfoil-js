@@ -33,26 +33,33 @@ const AUTHORIZED: Trust = { kind: "authorizedBy", authorize: () => undefined };
 
 /**
  * A verifier whose verifications carry the given keys; `keys` is read per
- * verification so a test can rotate them. The HPKE key is in the X25519
- * format unless `hpkeFormat` names another.
+ * verification so a test can rotate them. The `hpke` key is in the X25519
+ * format unless `hpkeFormat` names another. An `hpke-pq`
+ * item is added when `hpkePQ` is set, in the MLKEM768-X25519 format unless
+ * `hpkePQFormat` names another.
  */
-function verifier(keys: () => { tls?: string; hpke?: string; hpkeFormat?: string }): Verifier {
+function verifier(keys: () => { tls?: string; hpke?: string; hpkeFormat?: string; hpkePQ?: string; hpkePQFormat?: string }): Verifier {
   return {
     checkPinVerifiability: ({ repo = "" }: { repo?: string }) => {
       if (repo.includes(" ")) throw new UsageError(`bad repo ${repo}`);
     },
     verifyV3At: async () => {
       const k = keys();
+      const hpke = k.hpke;
+      const hpkeFormat = k.hpkeFormat ?? KEY_X25519_HPKE_V1_FORMAT;
+      const pqFormat = k.hpkePQFormat ?? KEY_MLKEM768_X25519_HPKE_V1_FORMAT;
       const material = [
         ...(k.tls === undefined ? [] : [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: k.tls }]),
-        ...(k.hpke === undefined ? [] : [{ id: "hpke", format: k.hpkeFormat ?? KEY_X25519_HPKE_V1_FORMAT, data: k.hpke }]),
+        ...(hpke === undefined ? [] : [{ id: "hpke", format: hpkeFormat, data: hpke }]),
+        ...(k.hpkePQ === undefined ? [] : [{ id: "hpke-pq", format: pqFormat, data: k.hpkePQ }]),
       ];
-      const known = k.hpkeFormat === undefined || k.hpkeFormat === KEY_X25519_HPKE_V1_FORMAT || k.hpkeFormat === KEY_MLKEM768_X25519_HPKE_V1_FORMAT;
+      const known = hpkeFormat === KEY_X25519_HPKE_V1_FORMAT || hpkeFormat === KEY_MLKEM768_X25519_HPKE_V1_FORMAT;
       return verifiedReport({
         cryptoMaterial: material.map((m) => ({ ...m })),
         tlsPublicKeyFP: k.tls,
-        hpkePublicKey: known ? k.hpke : undefined,
-        hpkePublicKeyFormat: known && k.hpke !== undefined ? (k.hpkeFormat ?? KEY_X25519_HPKE_V1_FORMAT) : undefined,
+        hpkePublicKey: known ? hpke : undefined,
+        hpkePublicKeyFormat: known && hpke !== undefined ? hpkeFormat : undefined,
+        hpkePQPublicKey: pqFormat === KEY_MLKEM768_X25519_HPKE_V1_FORMAT ? k.hpkePQ : undefined,
         codeDigest: "11".repeat(32),
         freshnessExpiresAt: new Date(Date.now() + 60_000),
       });
@@ -693,14 +700,21 @@ describe("EnclaveHTTPClient over EHBP", () => {
 });
 
 describe("HPKE key formats", () => {
-  /** An enclave whose EHBP key is hybrid, and whose key discovery advertises only an X25519 key of another identity. */
+  /**
+   * An enclave whose EHBP key is hybrid, and whose key discovery advertises
+   * an X25519 key config first and then a hybrid one, each of another
+   * identity. It answers `/bad-request` with a plaintext 400.
+   */
   let hybrid: EhbpServer;
   let discovered: Uint8Array;
 
   beforeAll(async () => {
-    discovered = await (await Identity.generate()).marshalConfig();
+    const x25519Config = await (await Identity.generate()).marshalConfig();
+    const hybridConfig = await (await Identity.generate(0x647a)).marshalConfig();
+    discovered = new Uint8Array([...x25519Config, ...hybridConfig]);
     hybrid = await startEhbpServer((seen) => {
       if (seen.path === PROTOCOL.KEYS_PATH) return { plaintext: true, headers: { "content-type": PROTOCOL.KEYS_MEDIA_TYPE }, body: discovered };
+      if (seen.path === "/bad-request") return { plaintext: true, status: 400, body: "bad request" };
       return { headers: { "content-type": "application/json" }, body: JSON.stringify({ path: seen.path, sealed: seen.sealed, text: new TextDecoder().decode(seen.body) }) };
     }, 0x647a);
   });
@@ -709,7 +723,9 @@ describe("HPKE key formats", () => {
     await hybrid.close();
   });
 
-  const ehbpClient = (server: EhbpServer, keys: { hpke?: string; hpkeFormat?: string }, network: Fetch) =>
+  type Keys = { hpke?: string; hpkeFormat?: string; hpkePQ?: string; hpkePQFormat?: string };
+
+  const ehbpClient = (server: EhbpServer, keys: Keys, network: Fetch) =>
     createEnclaveHTTPClient(
       "enclave.example",
       AUTHORIZED,
@@ -754,9 +770,9 @@ describe("HPKE key formats", () => {
   it("rejects a hybrid key whose ML-KEM part fails the encapsulation key check, or a key whose size its format doesn't name, sending nothing", async () => {
     // 0xff bytes pack 12-bit coefficients of 4095, which are not below q = 3329.
     for (const [keys, want] of [
-      [{ hpke: "ff".repeat(1216), hpkeFormat: KEY_MLKEM768_X25519_HPKE_V1_FORMAT }, /failed to parse HPKE public key: .*ML-KEM coefficient out of range/],
-      [{ hpke: ehbp.publicKeyHex, hpkeFormat: KEY_MLKEM768_X25519_HPKE_V1_FORMAT }, /HPKE public key does not match its format/],
-      [{ hpke: hybrid.publicKeyHex, hpkeFormat: KEY_X25519_HPKE_V1_FORMAT }, /HPKE public key does not match its format/],
+      [{ hpke: "ff".repeat(1216), hpkeFormat: KEY_MLKEM768_X25519_HPKE_V1_FORMAT }, /failed to parse HPKE public key "hpke": .*ML-KEM coefficient out of range/],
+      [{ hpke: ehbp.publicKeyHex, hpkeFormat: KEY_MLKEM768_X25519_HPKE_V1_FORMAT }, /HPKE public key "hpke" does not match its format/],
+      [{ hpke: hybrid.publicKeyHex, hpkeFormat: KEY_X25519_HPKE_V1_FORMAT }, /HPKE public key "hpke" does not match its format/],
     ] as const) {
       const network = recordingFetch(runtimeFetch);
       const err = await ehbpClient(hybrid, keys, network.fetch)
@@ -766,5 +782,92 @@ describe("HPKE key formats", () => {
       expect((err as Error).message).toMatch(want);
       expect(network.seen).toHaveLength(0);
     }
+  });
+
+  it("seals to the hpke-pq key with MLKEM768-X25519 when the document also carries an X25519 hpke key, and opens the response, without consulting key discovery", async () => {
+    const network = recordingFetch(runtimeFetch);
+    const before = { x25519: ehbp.seen.length, hybrid: hybrid.seen.length };
+    const client = await ehbpClient(hybrid, { hpke: ehbp.publicKeyHex, hpkePQ: hybrid.publicKeyHex }, network.fetch);
+    expect(lastFacts(client)?.hpkePQPublicKey).toBe(hybrid.publicKeyHex);
+    const res = await client.fetch(`${hybrid.origin}/echo`, { method: "POST", body: "a post-quantum prompt" });
+    expect(await res.json()).toEqual({ path: "/echo", sealed: true, text: "a post-quantum prompt" });
+    expect(network.seen.map((r) => new URL(r.url).pathname)).toEqual(["/echo"]);
+    expect(network.seen[0]!.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER)).toMatch(/^[0-9a-f]{2240}$/);
+    expect(hybrid.seen.slice(before.hybrid).map((r) => r.path)).toEqual(["/echo"]);
+    expect(ehbp.seen.length).toBe(before.x25519);
+  });
+
+  it("rejects an hpke-pq item in the X25519 or an unknown format under either transport", async () => {
+    const viaTLS = (keys: Keys) =>
+      createEnclaveHTTPClient(tls.host, AUTHORIZED, { transport: { kind: "tls" } }, { verifier: verifier(() => ({ tls: TEST_PIN, ...keys })), documentFetch: documents().fetch, tls: { ca: TEST_CERT }, sleep: async () => {} });
+    for (const [keys, want] of [
+      [{ hpkePQ: ehbp.publicKeyHex, hpkePQFormat: KEY_X25519_HPKE_V1_FORMAT }, /^attestation error: crypto_material item "hpke-pq" has format "https:\/\/tinfoil\.sh\/key\/x25519-hpke\/v1", want "https:\/\/tinfoil\.sh\/key\/mlkem768-x25519-hpke\/v1"/],
+      [{ hpkePQ: hybrid.publicKeyHex, hpkePQFormat: "https://example.com/key/other-hpke/v1" }, /^attestation error: crypto_material item "hpke-pq" has format "https:\/\/example\.com\/key\/other-hpke\/v1"/],
+    ] as const) {
+      await expect(viaTLS(keys), JSON.stringify(keys.hpkePQFormat)).rejects.toThrow(want);
+      const network = recordingFetch(runtimeFetch);
+      await expect(ehbpClient(hybrid, keys, network.fetch)).rejects.toThrow(want);
+      expect(network.seen).toHaveLength(0);
+    }
+  });
+
+  it("rejects a document without an hpke item under EHBP, with or without an hpke-pq item, and accepts it under TLS, sending nothing over EHBP", async () => {
+    for (const keys of [{}, { hpkePQ: hybrid.publicKeyHex }]) {
+      const network = recordingFetch(runtimeFetch);
+      const err = await ehbpClient(hybrid, keys, network.fetch)
+        .then((client) => client.fetch(`${hybrid.origin}/echo`, { method: "POST", body: "prompt" }))
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AttestationError);
+      expect((err as Error).message).toMatch(/document endorses no "hpke" key; cannot use the EHBP transport mode/);
+      expect(network.seen).toHaveLength(0);
+
+      const pinned = await createEnclaveHTTPClient(tls.host, AUTHORIZED, { transport: { kind: "tls" } }, { verifier: verifier(() => ({ tls: TEST_PIN, ...keys })), documentFetch: documents().fetch, tls: { ca: TEST_CERT } });
+      expect(JSON.parse(await (await pinned.fetch(`https://${tls.host}/echo`)).text())).toMatchObject({ path: "/echo" });
+      await pinned.close();
+    }
+  });
+
+  it("rejects an hpke-pq key whose ML-KEM part fails the encapsulation key check, sending nothing and never falling back to the hpke key", async () => {
+    // 0xff bytes pack 12-bit coefficients of 4095, which are not below q = 3329.
+    const keys = { hpke: ehbp.publicKeyHex, hpkePQ: "ff".repeat(1216) };
+    const network = recordingFetch(runtimeFetch);
+    const before = ehbp.seen.length;
+    const err = await ehbpClient(ehbp, keys, network.fetch)
+      .then((client) => client.fetch(`${ehbp.origin}/echo`, { method: "POST", body: "prompt" }))
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AttestationError);
+    expect((err as Error).message).toMatch(/failed to parse HPKE public key "hpke-pq": .*ML-KEM coefficient out of range/);
+    expect(network.seen).toHaveLength(0);
+    expect(ehbp.seen.length).toBe(before);
+
+    // The TLS transport seals nothing, so it doesn't use the key, and works.
+    const pinned = await createEnclaveHTTPClient(tls.host, AUTHORIZED, { transport: { kind: "tls" } }, { verifier: verifier(() => ({ tls: TEST_PIN, ...keys })), documentFetch: documents().fetch, tls: { ca: TEST_CERT } });
+    expect(JSON.parse(await (await pinned.fetch(`https://${tls.host}/echo`)).text())).toMatchObject({ path: "/echo" });
+    await pinned.close();
+  });
+
+  it("never seals to the hpke key after a request sealed to the hpke-pq key fails, the retry after re-verification included", async () => {
+    // The document endorses a hybrid key that the enclave doesn't hold, so that it answers every request sealed to it with a key configuration mismatch.
+    const stale = await (await Identity.generate(0x647a)).getPublicKeyHex();
+    let verified = 0;
+    const network = recordingFetch(runtimeFetch);
+    const client = await createEnclaveHTTPClient(
+      "enclave.example",
+      AUTHORIZED,
+      { transport: { kind: "ehbp", proxyURL: `${hybrid.origin}/`, fetch: network.fetch } },
+      { verifier: verifier(() => (verified++, { tls: "ab".repeat(32), hpke: ehbp.publicKeyHex, hpkePQ: stale })), documentFetch: documents().fetch, sleep: async () => {} },
+    );
+    const err = await client.fetch(`${hybrid.origin}/echo`, { method: "POST", body: "prompt" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(verified).toBe(2);
+    const encs = network.seen.map((r) => r.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER));
+    expect(encs).toHaveLength(2);
+    for (const enc of encs) expect(enc).toMatch(/^[0-9a-f]{2240}$/);
+
+    // An error response is handed back as it is, and nothing is sent again.
+    const bad = recordingFetch(runtimeFetch);
+    const answered = await ehbpClient(hybrid, { hpke: ehbp.publicKeyHex, hpkePQ: hybrid.publicKeyHex }, bad.fetch);
+    expect((await answered.fetch(`${hybrid.origin}/bad-request`, { method: "POST", body: "prompt" })).status).toBe(400);
+    expect(bad.seen.map((r) => r.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER))).toEqual([expect.stringMatching(/^[0-9a-f]{2240}$/)]);
   });
 });

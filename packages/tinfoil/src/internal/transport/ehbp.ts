@@ -11,7 +11,7 @@
  * to the caller, or, in a browser, which hides where it leads, failed too.
  * This mode works wherever fetch does, browsers included.
  */
-import { KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type VerifiedFacts } from "@tinfoilsh/verifier";
+import { CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_HPKE_PQ, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type VerifiedFacts } from "@tinfoilsh/verifier";
 import { Identity, PROTOCOL, type RequestContext } from "ehbp";
 import { AttestationError, ConfigurationError, messageOf, NetworkError, TinfoilError } from "../../errors.js";
 import type { Fetch } from "../../options.js";
@@ -73,6 +73,27 @@ export function checkEHBP(request: RequestShape): void {
   }
 }
 
+/**
+ * The attested key that bodies are sealed to, with the id of the item that
+ * endorses it and its format: the `hpke-pq` key when the document endorses
+ * one, since every runtime that the SDK supports implements
+ * MLKEM768-X25519, and the `hpke` key otherwise. A document without an
+ * `hpke` key has none, even when it endorses an `hpke-pq` key. An `hpke-pq`
+ * item in another format is rejected here as well as when the verification
+ * is accepted, so that it can never leave the `hpke` key to be sealed to.
+ */
+function sealingKey(v: VerifiedFacts): { id: string; key: string; format: string | undefined } | undefined {
+  const key = v.hpkePublicKey;
+  if (key === undefined) return undefined;
+  const pq = v.hpkePQPublicKey;
+  if (pq !== undefined) return { id: CRYPTO_MATERIAL_ID_HPKE_PQ, key: pq, format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT };
+  const other = v.cryptoMaterial.find((i) => i.id === CRYPTO_MATERIAL_ID_HPKE_PQ);
+  if (other !== undefined) {
+    throw new AttestationError(`HPKE public key ${JSON.stringify(CRYPTO_MATERIAL_ID_HPKE_PQ)} has format ${JSON.stringify(other.format)}, want ${JSON.stringify(KEY_MLKEM768_X25519_HPKE_V1_FORMAT)}`);
+  }
+  return { id: CRYPTO_MATERIAL_ID_HPKE, key, format: v.hpkePublicKeyFormat };
+}
+
 /** A mode that seals bodies to the HPKE key the current verification attests and sends them with `options.fetch`. */
 export function ehbpMode(options: EHBPOptions = {}): Mode {
   const send: Fetch = options.fetch ?? ((input, init) => fetch(input, init));
@@ -80,20 +101,21 @@ export function ehbpMode(options: EHBPOptions = {}): Mode {
     name: "ehbp",
     validateRequest: checkEHBP,
     async bind(v: VerifiedFacts): Promise<BoundFetch> {
-      const key = v.hpkePublicKey;
-      if (key === undefined) throw new AttestationError("document endorses no HPKE key; cannot use the EHBP transport mode (use the TLS transport mode)");
-      const format = v.hpkePublicKeyFormat;
+      const sealing = sealingKey(v);
+      if (sealing === undefined) throw new AttestationError(`document endorses no ${JSON.stringify(CRYPTO_MATERIAL_ID_HPKE)} key; cannot use the EHBP transport mode (use the TLS transport mode)`);
+      const { id, key, format } = sealing;
       const kem = format === undefined ? undefined : KEM_OF_FORMAT.get(format);
-      if (kem === undefined) throw new AttestationError(`HPKE public key has unknown format ${JSON.stringify(format)}`);
+      if (kem === undefined) throw new AttestationError(`HPKE public key ${JSON.stringify(id)} has unknown format ${JSON.stringify(format)}`);
       let identity: Identity;
       try {
         // The library checks the ML-KEM part of a hybrid key (FIPS 203 Section 7.2) here, before anything is sealed to it.
+        // A key that fails is an attestation failure, never a reason to seal to the other item instead.
         identity = await Identity.fromPublicKeyHex(key);
       } catch (err) {
-        throw new AttestationError(`failed to parse HPKE public key: ${messageOf(err)}`, { cause: err });
+        throw new AttestationError(`failed to parse HPKE public key ${JSON.stringify(id)}: ${messageOf(err)}`, { cause: err });
       }
       // The library picks the KEM by the key's size; the attested format decides it, so the two must agree.
-      if (identity.kemId !== kem) throw new AttestationError(`HPKE public key does not match its format ${JSON.stringify(format)}`);
+      if (identity.kemId !== kem) throw new AttestationError(`HPKE public key ${JSON.stringify(id)} does not match its format ${JSON.stringify(format)}`);
       return sealedFetchTo(identity, send);
     },
   };
