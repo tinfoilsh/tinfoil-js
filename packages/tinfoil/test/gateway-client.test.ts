@@ -289,8 +289,11 @@ describe("GatewayHTTPClient verifying a pinned model's replicas", () => {
     });
   }
 
-  async function failure(collateralFormat: string): Promise<{ err: unknown; sent: boolean }> {
-    const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { ...serving(collateralFormat), verifier: await Verifier.create() });
+  /** A catalog that serves "test-model" from both the repository and the project of the same name. */
+  const BOTH = new Map([["test-model", { repo: "tinfoilsh/test", project: "tinfoil-inference/test", hosts: ["replica-a.example", "replica-b.example"] }]]) as Catalog;
+
+  async function failure(collateralFormat: string, modelPins: GatewayOptions["modelPins"] = PINS): Promise<{ err: unknown; sent: boolean }> {
+    const client = await createGatewayHTTPClient({ modelPins, url: GATEWAY_URL, catalog: () => BOTH }, { ...serving(collateralFormat), verifier: await Verifier.create() });
     const seen = gateway.seen.length;
     const err = await client
       .fetch(`${API_URL}chat/completions`, { method: "POST", body: '{"model":"test-model"}', headers: { "content-type": "application/json" } })
@@ -316,7 +319,28 @@ describe("GatewayHTTPClient verifying a pinned model's replicas", () => {
     const cause = (err as AttestationError).cause as VerificationError;
     expect(cause).toBeInstanceOf(VerificationError);
     expect(cause.layer).toBe("provenance");
-    expect(cause.message).not.toMatch(/is pinned/);
+    expect(cause.message).toMatch(/no \S*sigstore-code\S* reference-values entry/);
+  });
+
+  it("refuses a replica of a model pinned to a project that attests through a repository of the same name, before the body is sent", async () => {
+    const { err, sent } = await failure(FORMAT_V2, new Map([["test-model", { project: "tinfoil-inference/test" }]]));
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(sent).toBe(false);
+    const cause = (err as AttestationError).cause as VerificationError;
+    expect(cause).toBeInstanceOf(VerificationError);
+    expect(cause.layer).toBe("provenance");
+    expect(cause.message).toMatch(/only a registry project is pinned/);
+  });
+
+  it("appraises a replica of a model pinned to a project against that project's config", async () => {
+    // The document carries no config, so it fails, but past the namespace check, at the project's missing config.
+    const { err, sent } = await failure(FORMAT_V3, new Map([["test-model", { project: "tinfoil-inference/test@r1" }]]));
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(sent).toBe(false);
+    const cause = (err as AttestationError).cause as VerificationError;
+    expect(cause).toBeInstanceOf(VerificationError);
+    expect(cause.layer).toBe("provenance");
+    expect(cause.message).toMatch(/no "tinfoil-config" reference-values entry/);
   });
 });
 
