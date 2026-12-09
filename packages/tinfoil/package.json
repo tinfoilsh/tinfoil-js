@@ -1,6 +1,6 @@
 {
   "name": "tinfoil",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Tinfoil secure OpenAI client wrapper",
   "type": "module",
   "main": "dist/index.js",
@@ -73,7 +73,7 @@
     "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
   },
   "dependencies": {
-    "@tinfoilsh/verifier": "2.0.0",
+    "@tinfoilsh/verifier": "2.1.0",
     "@types/ws": "^8.18.1",
     "ehbp": "^0.8.0",
     "ws": "^8.23.1"
