@@ -32,6 +32,7 @@ facts.enclaveMeasurement;  // the quote's authenticated registers
 facts.tlsPublicKeyFP;      // the endorsed TLS key (SPKI SHA-256), if any
 facts.hpkePublicKey;       // the endorsed HPKE key, if any
 facts.hpkePublicKeyFormat; // its format, which names the KEM that bodies are sealed with
+facts.hpkePQPublicKey;     // the endorsed hpke-pq key (MLKEM768-X25519), if any
 facts.freshnessExpiresAt;  // when a cached verification stops authorizing requests
 ```
 
@@ -60,7 +61,7 @@ const verifier = await Verifier.create({ kind: "registries", ids: [PUBLIC_REGIST
 
 `VerifiedFacts` is a frozen object of `readonly` properties: `codeDigest`, `codeTag`, `configRepo`, `codeMeasurement` (the registers the release fixes), `enclaveMeasurement`, `cryptoMaterial` and `cryptoMaterialData(id, format)` for every endorsed key, and `config`, `runtime` and `platform` for what a config-based verification accepted and where each reference came from.
 
-`PartialFacts` hold what the steps before a failure established, and each fact is set only once the step that establishes it passed. `expected`, set once provenance passed or was skipped, holds the accepted reference values: `configRepo`, `artifact`, `config` and `platform` as verified facts would report them, `codeMeasurement`, the registers that the release fixes in the layout of the platform that the document's CPU evidence names, and `measurement`, every register that the quote had to attest, set once the policy step resolved it. `measured`, set once the envelope passed, holds `cpu.measurement`, the registers that the hardware measured, set only once the quote authenticated, and `tlsPublicKeyFP` and `hpkePublicKeyFP`, the fingerprints of the keys that the document endorses. Only the policy step binds those keys to the enclave, so in a failed report they are the document's claim, and must be shown as unverified. Partial facts hold the HPKE key only as a fingerprint, the lowercase-hex SHA-256 of its bytes that `hpkePublicKeyFP(key)` computes. A measurement mismatch shows `expected.measurement` next to `measured.cpu.measurement`, register by register.
+`PartialFacts` hold what the steps before a failure established, and each fact is set only once the step that establishes it passed. `expected`, set once provenance passed or was skipped, holds the accepted reference values: `configRepo`, `artifact`, `config` and `platform` as verified facts would report them, `codeMeasurement`, the registers that the release fixes in the layout of the platform that the document's CPU evidence names, and `measurement`, every register that the quote had to attest, set once the policy step resolved it. `measured`, set once the envelope passed, holds `cpu.measurement`, the registers that the hardware measured, set only once the quote authenticated, and `tlsPublicKeyFP`, `hpkePublicKeyFP` and `hpkePQPublicKeyFP`, the fingerprints of the keys that the document endorses, the last two for its `hpke` and `hpke-pq` items. Only the policy step binds those keys to the enclave, so in a failed report they are the document's claim, and must be shown as unverified. Partial facts hold an HPKE key only as a fingerprint, the lowercase-hex SHA-256 of its bytes that `hpkePublicKeyFP(key)` computes. A measurement mismatch shows `expected.measurement` next to `measured.cpu.measurement`, register by register.
 
 A report and everything in it are frozen, except register bytes and `Date` values, which can't be frozen and must not be mutated; `report.clone()` gives a copy that shares neither. Its data properties survive a structured clone, such as `postMessage`.
 
@@ -84,7 +85,7 @@ Every error is a `VerifyError`, except from the hex helpers: `fromHex` verifies 
 
 ### Pinning
 
-Reading `tlsPublicKeyFP` pins nothing: a transport must compare it with the live peer certificate's SPKI fingerprint on every new TLS connection, in addition to normal hostname and certificate validation; `certPubkeyFP(certDer)` computes the same form from a DER certificate. Likewise `hpkePublicKey` only identifies the key request bodies must be sealed to.
+Reading `tlsPublicKeyFP` pins nothing: a transport must compare it with the live peer certificate's SPKI fingerprint on every new TLS connection, in addition to normal hostname and certificate validation; `certPubkeyFP(certDer)` computes the same form from a DER certificate. Likewise `hpkePublicKey` and `hpkePQPublicKey` only identify the keys that request bodies may be sealed to.
 
 See [Attestation architecture](https://docs.tinfoil.sh/verification/attestation-architecture) and [Verification in Tinfoil](https://docs.tinfoil.sh/verification/verification-in-tinfoil) for what gets verified.
 

@@ -33,6 +33,7 @@ const EXPORTS = [
   "fromHex",
   "CRYPTO_MATERIAL_ID_TLS",
   "CRYPTO_MATERIAL_ID_HPKE",
+  "CRYPTO_MATERIAL_ID_HPKE_PQ",
   "ATTESTATION_V3_FORMAT",
   "REPORT_DATA_V1_ALGORITHM",
   "CRYPTO_MATERIAL_V1_FORMAT",
@@ -73,7 +74,7 @@ const VERIFICATION_PROPERTIES = [
 const REPORT_PROPERTIES = ["steps", "verifiedFacts", "metadata"];
 const FAILED_REPORT_PROPERTIES = ["steps", "partialFacts", "metadata"];
 const REPORT_METHODS = ["clone", "failedStep", "toJSON", "withHost"].sort();
-const VERIFICATION_GETTERS = ["tlsPublicKeyFP", "hpkePublicKey", "hpkePublicKeyFormat"].sort();
+const VERIFICATION_GETTERS = ["tlsPublicKeyFP", "hpkePublicKey", "hpkePublicKeyFormat", "hpkePQPublicKey"].sort();
 const VERIFICATION_METHODS = ["cryptoMaterialData", "toJSON"].sort();
 
 /** The type-only exports, pinned under the test typecheck: a removed or renamed type fails compilation here. */

@@ -134,6 +134,20 @@ describe("VerifiedFacts", () => {
     expect(other.hpkePublicKeyFormat).toBeUndefined();
   });
 
+  it("reads the hpke-pq key only in the MLKEM768-X25519 format, beside the hpke key", () => {
+    const f = fields().fields;
+    const tls = { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "fp" };
+    const hpke = { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: "x" };
+    expect(makeVerification().v.hpkePQPublicKey).toBeUndefined();
+    const both = verifiedFactsOf({ ...f, cryptoMaterial: [tls, hpke, { id: "hpke-pq", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: "pq" }] });
+    expect(both.hpkePQPublicKey).toBe("pq");
+    expect(both.hpkePublicKey).toBe("x");
+    expect(both.hpkePublicKeyFormat).toBe(KEY_X25519_HPKE_V1_FORMAT);
+    const classical = verifiedFactsOf({ ...f, cryptoMaterial: [tls, hpke, { id: "hpke-pq", format: KEY_X25519_HPKE_V1_FORMAT, data: "y" }] });
+    expect(classical.hpkePQPublicKey).toBeUndefined();
+    expect(classical.hpkePublicKey).toBe("x");
+  });
+
   it("leaves optional facts undefined when not established", () => {
     const f = fields().fields;
     const v = verifiedFactsOf({ ...f, config: undefined, runtime: undefined, freshnessExpiresAt: undefined });

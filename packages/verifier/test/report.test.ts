@@ -61,7 +61,7 @@ describe("VerificationReport", () => {
     b.passed("envelope");
     b.passed("provenance");
     b.passed("quote");
-    b.measured = { tlsPublicKeyFP: "fp", cpu: { measurement: { platform: "tdx", mrtd: reg(1), rtmr0: reg(2), rtmr1: reg(3), rtmr2: reg(4), rtmr3: reg(5) } } };
+    b.measured = { tlsPublicKeyFP: "fp", hpkePublicKeyFP: "hfp", hpkePQPublicKeyFP: "pqfp", cpu: { measurement: { platform: "tdx", mrtd: reg(1), rtmr0: reg(2), rtmr1: reg(3), rtmr2: reg(4), rtmr3: reg(5) } } };
     b.expected = {
       configRepo: "org/repo",
       artifact: { source: "endorsement", repo: "org/repo", tag: "v1", digest: "d", name: "n", commit: "c", approvalTime: new Date("2026-01-01T00:00:00Z") },
@@ -136,6 +136,8 @@ describe("VerificationReport", () => {
         measured: {
           cpu_measurement: { platform: "tdx", mrtd: "01".repeat(48), rtmr0: "02".repeat(48), rtmr1: "03".repeat(48), rtmr2: "04".repeat(48), rtmr3: "05".repeat(48) },
           tls_public_key_fp: "fp",
+          hpke_public_key_fp: "hfp",
+          hpke_pq_public_key_fp: "pqfp",
         },
       },
       metadata: { verified_at: "2026-01-02T03:04:05Z", verifier: { name: "n", version: "v" } },
@@ -182,6 +184,18 @@ describe("VerificationReport", () => {
     expect(await fpOf(KEY_X25519_HPKE_V1_FORMAT, x25519)).toBe(toHex(await sha256(hex(x25519))));
     expect(await fpOf(KEY_MLKEM768_X25519_HPKE_V1_FORMAT, hybrid)).toBe(toHex(await sha256(hex(hybrid))));
     expect(await fpOf("https://example.invalid/kem", x25519)).toBeUndefined();
+  });
+
+  it("fingerprints the hpke-pq key beside the hpke key, and no hpke-pq key in another format", async () => {
+    const x25519 = "ab".repeat(32);
+    const hybrid = "cd".repeat(1216);
+    const both = await measuredKeys([
+      { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: x25519 },
+      { id: "hpke-pq", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: hybrid },
+    ]);
+    expect(both).toEqual({ hpkePublicKeyFP: toHex(await sha256(hex(x25519))), hpkePQPublicKeyFP: toHex(await sha256(hex(hybrid))) });
+    const x25519PQ = await measuredKeys([{ id: "hpke-pq", format: KEY_X25519_HPKE_V1_FORMAT, data: x25519 }]);
+    expect(x25519PQ).toEqual({});
   });
 });
 
