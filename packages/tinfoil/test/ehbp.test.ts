@@ -1,14 +1,15 @@
 /**
  * The EHBP transport against a local EHBP server: sealed bodies round-trip,
  * a bodyless request passes through unsealed, a streamed response is
- * opened chunk by chunk as it arrives, a response whose first chunk fails to
- * authenticate fails the fetch, a peer that no longer holds the key
+ * opened chunk by chunk as it arrives, a response that fails to authenticate
+ * is an attestation error and one that ends early a network error, whether
+ * the fetch opens it or its body is read, a peer that no longer holds the key
  * is reported as such and the request is replayed after re-verification,
  * tunnels and reserved headers are refused, a redirect is never
  * followed, a failing fetch is a network error, the proxy
  * header travels in plaintext, and the base URL rules.
  */
-import { AeadDecryptFailedError, Identity } from "ehbp";
+import { AeadDecryptFailedError, ChunkTooLargeError, FramingTruncatedError, Identity, InvalidResponseNonceError, MissingResponseNonceError, PROTOCOL } from "ehbp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
 import { Enclave } from "../src/internal/enclave.js";
@@ -68,6 +69,55 @@ beforeAll(async () => {
 afterAll(async () => {
   await server.close();
 });
+
+/** The sealed body's frames: each a 4-byte big-endian length and that many bytes of ciphertext. */
+function framesOf(bytes: Uint8Array): Uint8Array[] {
+  const frames: Uint8Array[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    const length = new DataView(bytes.buffer, bytes.byteOffset + at, 4).getUint32(0);
+    frames.push(bytes.slice(at, at + 4 + length));
+    at += 4 + length;
+  }
+  return frames;
+}
+
+function concat(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+/** A 4-byte frame length beyond any chunk the protocol allows. */
+const OVERSIZED = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+
+/** A mode whose fetch hands back the sealed response with its frames and headers rewritten, counting what it sends. */
+function rewriting(rewrite: (frames: Uint8Array[], headers: Headers) => Uint8Array[]): { mode: ReturnType<typeof ehbpMode>; sent: () => number } {
+  let sent = 0;
+  const mode = ehbpMode({
+    fetch: async (input, init) => {
+      sent++;
+      const response = await fetch(input, init);
+      const headers = new Headers(response.headers);
+      const bytes = concat(rewrite(framesOf(new Uint8Array(await response.arrayBuffer())), headers));
+      return new Response(bytes, { status: response.status, headers });
+    },
+  });
+  return { mode, sent: () => sent };
+}
+
+/** The error that `run` rejects with. */
+async function failure(run: () => Promise<unknown>): Promise<Error> {
+  return run().then(
+    () => {
+      throw new Error("expected a failure");
+    },
+    (e: unknown) => e as Error,
+  );
+}
 
 describe("checkEHBP", () => {
   it("refuses a CONNECT or an upgrade, and allows other requests with or without a body", () => {
@@ -151,19 +201,102 @@ describe("ehbpMode", () => {
     expect(sseEnded).toBe(true);
   });
 
-  it("fails the fetch, as a network error, when the first chunk of a sealed response does not authenticate", async () => {
-    const tampering = await ehbpMode({
-      fetch: async (input, init) => {
-        const response = await fetch(input, init);
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        bytes[bytes.length - 1]! ^= 1;
-        return new Response(bytes, { status: response.status, headers: response.headers });
-      },
-    }).bind(verification(server.publicKeyHex));
-    const err = await tampering.fetch(`${server.origin}/echo`, { method: "POST", body: "x" }).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(NetworkError);
-    expect((err as Error).message).toMatch(/^network error: failed to open the response: AEAD_DECRYPT_FAILED/);
-    expect((err as Error).cause).toBeInstanceOf(AeadDecryptFailedError);
+  it("fails the fetch, as an attestation error, when the first chunk of a sealed response does not authenticate", async () => {
+    const tampering = await rewriting((frames) => {
+      frames[0]![frames[0]!.length - 1]! ^= 1;
+      return frames;
+    }).mode.bind(verification(server.publicKeyHex));
+    const err = await failure(() => tampering.fetch(`${server.origin}/echo`, { method: "POST", body: "x" }));
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(err.message).toMatch(/^attestation error: failed to open the response: AEAD_DECRYPT_FAILED/);
+    expect(err.cause).toBeInstanceOf(AeadDecryptFailedError);
+  });
+
+  it("fails the fetch, as an attestation error, for an oversized first chunk or an invalid response nonce", async () => {
+    const oversized = await rewriting(() => [OVERSIZED]).mode.bind(verification(server.publicKeyHex));
+    const tooLarge = await failure(() => oversized.fetch(`${server.origin}/echo`, { method: "POST", body: "x" }));
+    expect(tooLarge).toBeInstanceOf(AttestationError);
+    expect(tooLarge.message).toMatch(/^attestation error: failed to open the response: CHUNK_TOO_LARGE/);
+    expect(tooLarge.cause).toBeInstanceOf(ChunkTooLargeError);
+
+    for (const nonce of ["zz", "ab".repeat(16)]) {
+      const forged = await rewriting((frames, headers) => {
+        headers.set(PROTOCOL.RESPONSE_NONCE_HEADER, nonce);
+        return frames;
+      }).mode.bind(verification(server.publicKeyHex));
+      const err = await failure(() => forged.fetch(`${server.origin}/echo`, { method: "POST", body: "x" }));
+      expect(err, nonce).toBeInstanceOf(AttestationError);
+      expect(err.message, nonce).toMatch(/^attestation error: failed to open the response: INVALID_RESPONSE_NONCE/);
+      expect(err.cause, nonce).toBeInstanceOf(InvalidResponseNonceError);
+    }
+  });
+
+  it("fails a body read, as an attestation error, when a later chunk does not authenticate or is oversized", async () => {
+    const cases: [string, (frames: Uint8Array[]) => Uint8Array[], RegExp][] = [
+      [
+        "forged",
+        (frames) => {
+          frames[frames.length - 1]![frames[frames.length - 1]!.length - 1]! ^= 1;
+          return frames;
+        },
+        /^attestation error: failed to read the response: AEAD_DECRYPT_FAILED/,
+      ],
+      ["oversized", (frames) => [frames[0]!, OVERSIZED], /^attestation error: failed to read the response: CHUNK_TOO_LARGE/],
+    ];
+    for (const [name, rewrite, message] of cases) {
+      const bound = await rewriting(rewrite).mode.bind(verification(server.publicKeyHex));
+      const res = await bound.fetch(`${server.origin}/sse`, { method: "POST", body: "start" });
+      const reader = res.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value), name).toBe("data: chunk 1\n\n");
+      const err = await failure(async () => {
+        for (;;) if ((await reader.read()).done) break;
+      });
+      expect(err, name).toBeInstanceOf(AttestationError);
+      expect(err.message, name).toMatch(message);
+    }
+  });
+
+  it("reports a sealed response that ends early as a network error, when it opens and while its body is read", async () => {
+    const cutFirst = await rewriting((frames) => [frames[0]!.slice(0, frames[0]!.length - 1)]).mode.bind(verification(server.publicKeyHex));
+    const opening = await failure(() => cutFirst.fetch(`${server.origin}/echo`, { method: "POST", body: "x" }));
+    expect(opening).toBeInstanceOf(NetworkError);
+    expect(opening.message).toMatch(/^network error: failed to open the response: FRAMING_TRUNCATED/);
+    expect(opening.cause).toBeInstanceOf(FramingTruncatedError);
+
+    const cutLast = await rewriting((frames) => [...frames.slice(0, -1), frames[frames.length - 1]!.slice(0, 6)]).mode.bind(verification(server.publicKeyHex));
+    const res = await cutLast.fetch(`${server.origin}/sse`, { method: "POST", body: "start" });
+    const reading = await failure(() => res.text());
+    expect(reading).toBeInstanceOf(NetworkError);
+    expect(reading.message).toMatch(/^network error: failed to read the response: FRAMING_TRUNCATED/);
+    expect(reading.cause).toBeInstanceOf(FramingTruncatedError);
+  });
+
+  it("neither verifies again nor replays a request whose response does not authenticate", async () => {
+    let verified = 0;
+    const verifier = { checkPinVerifiability: () => {}, verifyV3At: async () => (verified++, verifiedReport(verification(server.publicKeyHex))) } as unknown as Verifier;
+    const enclave = await Enclave.create({ host: "127.0.0.1", pin: {}, verifier, fetch: async () => new Response(new Uint8Array([1])), sleep: async () => {} });
+    const forged = rewriting((frames) => {
+      frames[0]![frames[0]!.length - 1]! ^= 1;
+      return frames;
+    });
+    const replayed = withReplay(new KeyedTransport(enclave, forged.mode).fetch, isKeyRejection);
+    const err = await failure(() => replayed(`${server.origin}/echo`, { method: "POST", body: "x" }));
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(err.cause).toBeInstanceOf(AeadDecryptFailedError);
+    expect(isKeyRejection(err)).toBe(false);
+    expect(forged.sent()).toBe(1);
+    expect(verified).toBe(1);
+  });
+
+  it("leaves an abort while the body is read as the caller's own reason", async () => {
+    const reason = new Error("caller gave up");
+    const controller = new AbortController();
+    const bound = await mode.bind(verification(server.publicKeyHex));
+    const res = await bound.fetch(`${server.origin}/sse`, { method: "POST", body: "start", signal: controller.signal });
+    const reader = res.body!.getReader();
+    await reader.read();
+    controller.abort(reason);
+    await expect(reader.read()).rejects.toBe(reason);
   });
 
   it("leaves an abort while the fetch waits for the first chunk as the caller's own reason", async () => {
@@ -236,13 +369,15 @@ describe("ehbpMode", () => {
     expect(server.seen.length).toBe(before + 1);
   });
 
-  it("returns a plaintext error status as is and rejects a sealed exchange answered without a nonce", async () => {
+  it("returns a plaintext error status as is and rejects, as an attestation error, a success answered without a nonce", async () => {
     const bound = await mode.bind(verification(server.publicKeyHex));
     const res = await bound.fetch(`${server.origin}/error`, { method: "POST", body: "x" });
     expect(res.status).toBe(503);
     expect(await res.text()).toBe("busy");
-    await expect(bound.fetch(`${server.origin}/nonce-less`, { method: "POST", body: "x" })).rejects.toThrow(/answered without the Ehbp-Response-Nonce header/);
-    await expect(bound.fetch(`${server.origin}/nonce-less`, { method: "POST", body: "x" })).rejects.toBeInstanceOf(NetworkError);
+    const err = await failure(() => bound.fetch(`${server.origin}/nonce-less`, { method: "POST", body: "x" }));
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(err.message).toBe("attestation error: sealed exchange answered without the Ehbp-Response-Nonce header");
+    expect(err.cause).toBeInstanceOf(MissingResponseNonceError);
   });
 
   it("refuses tunnels, bodies on GET, and reserved headers before sending", async () => {

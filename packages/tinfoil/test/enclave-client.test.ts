@@ -9,7 +9,8 @@ import { Identity, PROTOCOL } from "ehbp";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { checkEnclaveOptions, createEnclaveHTTPClient, EnclaveHTTPClient, resolveTransport, type EnclaveClientSeams } from "../src/enclave-client.js";
 import { checkTransportMode, defaultTransportMode, isBun, isServerRuntime } from "../src/internal/platform.js";
-import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
+import { AttestationError, ConfigurationError, findTinfoilError, NetworkError } from "../src/errors.js";
+import { APIConnectionError } from "openai";
 import { OpenAIClient, type OpenAIClientOptions } from "../src/openai-client.js";
 import type { EnclaveOptions, Fetch, Transport } from "../src/options.js";
 import type { Trust } from "../src/trust.js";
@@ -548,6 +549,37 @@ describe("EnclaveHTTPClient after a failed re-verification over TLS", () => {
 });
 
 describe("EnclaveHTTPClient over EHBP", () => {
+  it("fails a forged response through the OpenAI client as an attestation error, sending each attempt once and verifying once", async () => {
+    const docs = documents();
+    let sent = 0;
+    // Each sealed response comes back with its first chunk forged.
+    const forging: Fetch = async (input, init) => {
+      sent++;
+      const response = await runtimeFetch(input, init);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      bytes[bytes.length - 1]! ^= 1;
+      return new Response(bytes, { status: response.status, headers: response.headers });
+    };
+    const http = createEnclaveHTTPClient("enclave.example", AUTHORIZED, { transport: { kind: "ehbp", proxyURL: `${ehbp.origin}/`, fetch: forging } }, { verifier: verifier(() => ({ tls: "ab".repeat(32), hpke: ehbp.publicKeyHex })), documentFetch: docs.fetch });
+    const ai = await openAIOver(http, { apiKey: "k", maxRetries: 0 });
+    const request = { model: "m", messages: [{ role: "user" as const, content: "hi" }] };
+    const err = await ai.chat.completions.create(request).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(APIConnectionError);
+    const sdk = findTinfoilError(err);
+    expect(sdk).toBeInstanceOf(AttestationError);
+    expect(sdk!.message).toMatch(/^attestation error: failed to open the response: AEAD_DECRYPT_FAILED/);
+    expect(sent).toBe(1);
+    expect(docs.calls).toHaveLength(1);
+
+    // openai-node retries whatever its fetch throws; each retry is a new sealed request to the verified enclave, and fails closed too.
+    sent = 0;
+    const retried = await ai.withOptions({ maxRetries: 2 }).chat.completions.create(request).catch((e: unknown) => e);
+    expect(findTinfoilError(retried)).toBeInstanceOf(AttestationError);
+    expect(sent).toBe(3);
+    expect(docs.calls).toHaveLength(1);
+    await ai.httpClient.close();
+  });
+
   it("seals requests to the enclave's key and reaches the enclave through a proxy with the enclave header", async () => {
     const docs = documents();
     // The network reaches the proxy and nothing else, so a request to the enclave's own origin is seen leaving and refused here, not sent anywhere.
