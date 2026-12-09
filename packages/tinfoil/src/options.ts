@@ -460,15 +460,30 @@ export interface RouterOptions {
 }
 
 /**
- * Pins a model to `tinfoilsh/name[@tag][@sha256:digest]`. The pin names a
- * GitHub repository only: the model's replicas must attest through that
- * repository's release, and a replica that attests through a config registry
- * project of the same name doesn't satisfy it.
+ * Pins a model to the config registry project
+ * `tinfoil-inference/name[@revision][@sha256:digest]` that its replicas
+ * attest through, or, deprecated, to the GitHub repository
+ * `tinfoilsh/name[@tag][@sha256:digest]`. A pin names exactly one of them,
+ * and its own namespace only: a replica that attests through the other
+ * namespace under the same name doesn't satisfy it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
 export interface ModelPin {
-  readonly repo: string;
+  /**
+   * The config registry project that the model's replicas are verified
+   * against, with any revision and digest that they must match.
+   */
+  readonly project?: string;
+  /**
+   * The GitHub repository that the model's replicas are verified against.
+   *
+   * @deprecated A repository pin matches only repository (v2) collateral,
+   * and Tinfoil's model enclaves attest through `tinfoil-inference/`
+   * config registry projects. Use {@link ModelPin.project}; `repo` will be
+   * removed together with support for repository collateral.
+   */
+  readonly repo?: string;
   /**
    * The pin's policy: undefined inherits {@link GatewayOptions.policy}, and a
    * policy replaces it entirely, so an unset field takes the SDK's default
@@ -535,7 +550,8 @@ export interface ReplicaVerification {
  */
 export interface GatewayOptions {
   /**
-   * Pins models to repositories. A model without a pin is served only from
+   * Pins models to config registry projects, or, deprecated, to
+   * repositories. A model without a pin is served only from
    * the `tinfoil-inference` config registry project that the catalog names
    * for it, which its replicas are verified against; a request for any
    * other model is a {@link ConfigurationError} that contacts no replica.
