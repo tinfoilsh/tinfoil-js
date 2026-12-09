@@ -6,12 +6,12 @@
 import { describe, expect, it } from "vitest";
 import { dangerousTestOnlyVerifier } from "../conformance/testing.js";
 import { CONFIG_ENDORSEMENT_V2_FORMAT, CONFIG_ID, FORMAT_V3, ROLE_REFERENCE_VALUES } from "../src/document/collateral/collateral.js";
-import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, NONCE_SIZE, SEV_SNP_REPORT_V1_FORMAT } from "../src/document/document.js";
+import { KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, NONCE_SIZE, SEV_SNP_REPORT_V1_FORMAT } from "../src/document/document.js";
 import { UsageError, VerificationError } from "../src/errors.js";
 import { sha256, toHex } from "../src/internal/bytes.js";
 import { ARTIFACT_FORMAT_V2 } from "../src/internal/policy/artifact.js";
 import type { ExpectedSevSnp, ExpectedTdx, SevSnpMeasurement, TdxMeasurement } from "../src/measurement.js";
-import { hpkePublicKeyFP, ReportBuilder, type StepStatus, type VerificationReport } from "../src/report.js";
+import { hpkePublicKeyFP, measuredKeys, ReportBuilder, type StepStatus, type VerificationReport } from "../src/report.js";
 import { verifiedFactsOf } from "../src/verification.js";
 import { Verifier, type ConfigTrust } from "../src/verifier.js";
 import { buildDocument } from "./helpers/builder.js";
@@ -173,6 +173,15 @@ describe("VerificationReport", () => {
     expect(await hpkePublicKeyFP(key)).toBe(toHex(await sha256(hex(key))));
     expect(await hpkePublicKeyFP(key)).toMatch(/^[0-9a-f]{64}$/);
     for (const bad of ["", "AB".repeat(32), "abc", "zz"]) expect(await hpkePublicKeyFP(bad)).toBeUndefined();
+  });
+
+  it("fingerprints the endorsed HPKE key in either HPKE key format, and no key in another format", async () => {
+    const x25519 = "ab".repeat(32);
+    const hybrid = "cd".repeat(1216);
+    const fpOf = async (format: string, data: string) => (await measuredKeys([{ id: "hpke", format, data }])).hpkePublicKeyFP;
+    expect(await fpOf(KEY_X25519_HPKE_V1_FORMAT, x25519)).toBe(toHex(await sha256(hex(x25519))));
+    expect(await fpOf(KEY_MLKEM768_X25519_HPKE_V1_FORMAT, hybrid)).toBe(toHex(await sha256(hex(hybrid))));
+    expect(await fpOf("https://example.invalid/kem", x25519)).toBeUndefined();
   });
 });
 

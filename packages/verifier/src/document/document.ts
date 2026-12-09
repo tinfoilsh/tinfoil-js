@@ -41,6 +41,15 @@ export const NVIDIA_GPU_EVIDENCE_V1_FORMAT = "https://tinfoil.sh/format/nvidia-g
 export const KEY_SPKI_FP_SHA256_V1_FORMAT = "https://tinfoil.sh/key/spki-fp-sha256/v1";
 export const KEY_SPKI_V1_FORMAT = "https://tinfoil.sh/key/spki/v1";
 export const KEY_X25519_HPKE_V1_FORMAT = "https://tinfoil.sh/key/x25519-hpke/v1";
+/** An MLKEM768-X25519 (X-Wing) HPKE public key: the ML-KEM-768 encapsulation key followed by the X25519 key. */
+export const KEY_MLKEM768_X25519_HPKE_V1_FORMAT = "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1";
+
+/** The data size in bytes of each key format whose size is known. */
+const KEY_FORMAT_SIZES: ReadonlyMap<string, number> = new Map([
+  [KEY_SPKI_FP_SHA256_V1_FORMAT, 32],
+  [KEY_X25519_HPKE_V1_FORMAT, 32],
+  [KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1216],
+]);
 
 // Conventional crypto-material identifiers.
 export const CRYPTO_MATERIAL_ID_TLS = "tls";
@@ -406,8 +415,9 @@ export function parseCryptoMaterial(encoded: string): { items: CryptoMaterialIte
     if (item.id === "" || item.format === "") throw new Error("crypto_material item is incomplete");
     if (seen.has(item.id)) throw new Error(`duplicate crypto_material item id "${item.id}"`);
     seen.add(item.id);
-    if (item.format === KEY_SPKI_FP_SHA256_V1_FORMAT || item.format === KEY_X25519_HPKE_V1_FORMAT) {
-      decodeLowerHex(`crypto_material item "${item.id}" data`, item.data, 32);
+    const size = KEY_FORMAT_SIZES.get(item.format);
+    if (size !== undefined) {
+      decodeLowerHex(`crypto_material item "${item.id}" data`, item.data, size);
     } else {
       if (item.data === "") throw new Error(`crypto_material item "${item.id}" data is empty`);
       if (!isLowerHex(item.data) || item.data.length % 2 !== 0) {

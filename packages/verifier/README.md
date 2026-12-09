@@ -27,11 +27,12 @@ const document = new Uint8Array(await response.arrayBuffer());
 const report = await verifier.verifyV3(document, nonce, { repo: "tinfoilsh/confidential-model-router", project: "tinfoilsh/confidential-model-router" });
 const facts = report.verifiedFacts!; // set on every report that verifyV3 returns
 
-facts.codeDigest;         // the verified release
-facts.enclaveMeasurement; // the quote's authenticated registers
-facts.tlsPublicKeyFP;     // the endorsed TLS key (SPKI SHA-256), if any
-facts.hpkePublicKey;      // the endorsed HPKE key, if any
-facts.freshnessExpiresAt; // when a cached verification stops authorizing requests
+facts.codeDigest;          // the verified release
+facts.enclaveMeasurement;  // the quote's authenticated registers
+facts.tlsPublicKeyFP;      // the endorsed TLS key (SPKI SHA-256), if any
+facts.hpkePublicKey;       // the endorsed HPKE key, if any
+facts.hpkePublicKeyFormat; // its format, which names the KEM that bodies are sealed with
+facts.freshnessExpiresAt;  // when a cached verification stops authorizing requests
 ```
 
 `verifyV3` samples the clock once and judges every time-bound check at that instant; `verifyV3At(document, nonce, pin, when)` uses `when` instead. `pin` is `{ repo }` for a GitHub repository (`owner/name[@tag][@sha256:digest]`), `{ project }` for a config registry project (`org/project[@revision][@sha256:digest]`), or both to accept either; neither is satisfied by the other's collateral. An empty pin is a `UsageError` unless the verifier configures its own config trust. `parseReference` validates a reference, and `checkPinVerifiability(pin)` rejects a pin the verifier could never accept, without a document.
