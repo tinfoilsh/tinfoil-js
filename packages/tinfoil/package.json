@@ -76,7 +76,7 @@
     "@tinfoilsh/verifier": "2.0.0-rc.7",
     "@types/ws": "^8.18.1",
     "ehbp": "^0.7.2",
-    "ws": "^8.21.0"
+    "ws": "^8.23.1"
   },
   "peerDependencies": {
     "@ai-sdk/openai-compatible": "^3.0.7",
