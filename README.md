@@ -12,8 +12,6 @@ A TypeScript client for verifiably private AI inference with Tinfoil. It wraps t
 npm install tinfoil
 ```
 
-This README describes the 2.0 API. The 1.x API is documented in the [v1.4.0 README](https://github.com/tinfoilsh/tinfoil-js/blob/v1.4.0/README.md).
-
 What to install depends on the entry point that you import:
 
 | Entry point | Install |
@@ -243,7 +241,7 @@ The gateway client verifies each model's replicas separately. Its `ensureVerifie
 
 ## Documentation
 
-- [JavaScript SDK documentation](https://docs.tinfoil.sh/sdk/javascript-sdk), which may still describe the 1.x API; for 2.0, use this README and the migration guide below.
+- [JavaScript SDK documentation](https://docs.tinfoil.sh/sdk/javascript-sdk)
 - Realtime transcription over WebSockets uses `createRealtimeWebSocket(client, { model })` from `tinfoil/openai`, which opens a session over a WebSocket pinned to the attested key.
 - [Examples](packages/tinfoil/examples/), including the Vercel AI SDK provider (`createTinfoil` from `tinfoil/ai-sdk`) on the server and in React.
 - [Migrating from 1.x to 2.0](https://github.com/tinfoilsh/tinfoil-js/blob/main/MIGRATION.md).
