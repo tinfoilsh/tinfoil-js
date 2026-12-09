@@ -95,7 +95,9 @@ export class NetworkError extends TinfoilError {
  * names the check that rejected it and whose `report` shows the step that
  * failed and what the steps before it established. A connection whose key
  * doesn't match the attested one, or a key the enclave no longer holds after
- * rotation, is reported as an AttestationError too.
+ * rotation, is reported as an AttestationError too, and so is a sealed EHBP
+ * response that doesn't authenticate, when it is opened or while its body is
+ * read.
  */
 export class AttestationError extends TinfoilError {
   constructor(message: string, options?: { cause?: unknown }) {

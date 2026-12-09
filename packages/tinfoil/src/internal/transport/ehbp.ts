@@ -12,7 +12,7 @@
  * This mode works wherever fetch does, browsers included.
  */
 import { CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_HPKE_PQ, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type VerifiedFacts } from "@tinfoilsh/verifier";
-import { Identity, PROTOCOL, type RequestContext } from "ehbp";
+import { Code, codeOf, Identity, MissingResponseNonceError, PROTOCOL, type RequestContext } from "ehbp";
 import { AttestationError, ConfigurationError, messageOf, NetworkError, TinfoilError } from "../../errors.js";
 import type { Fetch } from "../../options.js";
 import { isLoopback } from "./base-url.js";
@@ -32,6 +32,23 @@ const RESERVED_HEADERS = ["content-length", "transfer-encoding", "host", PROTOCO
 const REDIRECTED = "the server redirected the request, which a sealed request does not follow";
 
 const MAX_PROBLEM_BYTES = 64 * 1024;
+
+/**
+ * The EHBP failures that mean a response did not authenticate: a response
+ * nonce that is missing, invalid or repeated, or a chunk that doesn't
+ * decrypt or that breaks the framing's bounds. Such a response may not come
+ * from the attested key, so it fails closed as an attestation error. Any
+ * other EHBP failure, such as a body that ends early, which the network can
+ * cause, is a network error.
+ */
+const UNAUTHENTICATED: ReadonlySet<string> = new Set([
+  Code.MISSING_RESPONSE_NONCE,
+  Code.INVALID_RESPONSE_NONCE,
+  Code.DUPLICATE_RESPONSE_NONCE,
+  Code.AEAD_DECRYPT_FAILED,
+  Code.CHUNK_TOO_LARGE,
+  Code.SEQUENCE_OVERFLOW,
+]);
 
 /**
  * The HPKE KEM that each HPKE key format names: DHKEM(X25519, HKDF-SHA256),
@@ -130,7 +147,10 @@ export function sealedFetchTo(identity: Identity, send: Fetch): BoundFetch {
  * Seals the request body to `identity`, sends it, and decrypts the response
  * chunk by chunk. A bodyless request passes through unsealed and its
  * response is plaintext. A peer that no longer holds the key answers with
- * a key-configuration problem, reported as the peer lacking the key.
+ * a key-configuration problem, reported as the peer lacking the key. A
+ * sealed response that does not authenticate, when it is opened or while
+ * its body is read, is an attestation error, and one that ends early is a
+ * network error; the caller's abort surfaces its own reason.
  */
 async function sealedFetch(identity: Identity, send: Fetch, input: string | URL | Request, init?: RequestInit): Promise<Response> {
   // The transport validates this too, but the bound fetch can be used alone.
@@ -163,20 +183,66 @@ async function sealedFetch(identity: Identity, send: Fetch, input: string | URL 
   if (response.headers.has(PROTOCOL.RESPONSE_NONCE_HEADER)) {
     // Opening reads the body until its first chunk authenticates, so a read
     // that the caller's abort ended is the caller's cancellation.
+    let opened: Response;
     try {
-      const opened = await identity.decryptResponseWithContext(response, sealed.context);
-      recoveryContexts.set(opened, sealed.context);
-      return opened;
+      opened = await identity.decryptResponseWithContext(response, sealed.context);
     } catch (err) {
       await response.body?.cancel().catch(() => {});
       if (request.signal.aborted) throw err;
-      throw new NetworkError(`failed to open the response: ${messageOf(err)}`, { cause: err });
+      throw classifyEHBP(err, "failed to open the response");
     }
+    const classified = withClassifiedBody(opened, request.signal);
+    recoveryContexts.set(classified, sealed.context);
+    return classified;
   }
   // An error status may come from a proxy or from the peer before it could seal.
   if (response.status >= 400) return response;
   await response.body?.cancel().catch(() => {});
-  throw new NetworkError(`sealed exchange answered without the ${PROTOCOL.RESPONSE_NONCE_HEADER} header`);
+  // A success without a nonce may not come from the attested key at all.
+  const missing = new MissingResponseNonceError(`missing ${PROTOCOL.RESPONSE_NONCE_HEADER} header`);
+  throw new AttestationError(`sealed exchange answered without the ${PROTOCOL.RESPONSE_NONCE_HEADER} header`, { cause: missing });
+}
+
+/**
+ * `err`, a failure to open or read a sealed response, as an attestation
+ * error when it means that the response did not authenticate, and as a
+ * network error otherwise; `err` is the cause either way.
+ */
+function classifyEHBP(err: unknown, what: string): TinfoilError {
+  const code = codeOf(err);
+  const message = `${what}: ${messageOf(err)}`;
+  if (code !== undefined && UNAUTHENTICATED.has(code)) return new AttestationError(message, { cause: err });
+  return new NetworkError(message, { cause: err });
+}
+
+/**
+ * `opened` with a body whose EHBP failures, such as a later chunk that does
+ * not authenticate, are classified as {@link classifyEHBP} does. Any other
+ * error, such as the runtime's own failure to read, and any error once
+ * `signal`, the caller's, has aborted, passes through unchanged. Cancelling
+ * the body cancels the sealed body.
+ */
+function withClassifiedBody(opened: Response, signal: AbortSignal): Response {
+  const source = opened.body;
+  if (source === null) return opened;
+  const reader = source.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      let result;
+      try {
+        result = await reader.read();
+      } catch (err) {
+        controller.error(signal.aborted || codeOf(err) === undefined ? err : classifyEHBP(err, "failed to read the response"));
+        return;
+      }
+      if (result.done) controller.close();
+      else controller.enqueue(result.value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(body, { status: opened.status, statusText: opened.statusText, headers: opened.headers });
 }
 
 /**
