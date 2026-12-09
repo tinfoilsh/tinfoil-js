@@ -222,7 +222,8 @@ describe("GatewayPolicy", () => {
     expect(policy.verifierFor(resolved.replica)).toBe(v);
     // A pin takes precedence over the catalog's project.
     const byPin = policy.resolve("pinned", catalog).replica;
-    expect(replicaPin(byPin)).toEqual({ repo: "tinfoilsh/pinned", project: "tinfoilsh/pinned" });
+    // A pin names its repository only, never a registry project of the same name.
+    expect(replicaPin(byPin)).toEqual({ repo: "tinfoilsh/pinned" });
     expect(policy.verifierFor(byPin)).toBe(pinned);
     for (const model of ["repository", "elsewhere", "revision", "missing"]) {
       expect(() => policy.resolve(model, catalog), model).toThrow(ConfigurationError);
@@ -665,7 +666,7 @@ describe("GatewayTransport", () => {
     const v = await t.ensureVerified(MODEL);
     expect(v.verifiedFacts?.hpkePublicKey).toBe(keyOf(order[1]!));
     expect([...new Set(attempts)]).toEqual([order[0], order[1]]);
-    expect(pins).toEqual([{ repo: "tinfoilsh/test@v1", project: "tinfoilsh/test@v1" }]);
+    expect(pins).toEqual([{ repo: "tinfoilsh/test@v1", project: "" }]);
     await t.ensureVerified(MODEL);
     expect(pins).toHaveLength(1);
     expect(t.replicas()[0]).toMatchObject({ host: order[1], reference: "tinfoilsh/test@v1", pinnedModel: MODEL, models: [] });
