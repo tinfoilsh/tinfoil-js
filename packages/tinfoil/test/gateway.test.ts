@@ -190,9 +190,42 @@ describe("GatewayPolicy", () => {
   it("checks the pins before any network I/O", async () => {
     await expect(GatewayPolicy.create(undefined, undefined, fixed(v))).resolves.toBeInstanceOf(GatewayPolicy);
     await expect(GatewayPolicy.create(new Map([["m", { repo: "evil/m" }]]), undefined, fixed(v))).rejects.toThrow(/must belong to tinfoilsh\//);
-    await expect(GatewayPolicy.create(new Map([[" ", { repo: "tinfoilsh/m" }]]), undefined, fixed(v))).rejects.toThrow(/must belong to/);
+    await expect(GatewayPolicy.create(new Map([[" ", { project: "tinfoil-inference/m" }]]), undefined, fixed(v))).rejects.toThrow(/empty model/);
     await expect(GatewayPolicy.create(new Map([["m", { repo: "tinfoilsh/m@@" }]]), undefined, fixed(v))).rejects.toBeInstanceOf(ConfigurationError);
     await expect(GatewayPolicy.create(new Map([["m", { repo: "tinfoilsh/m@v1" }]]), undefined, fixed(v))).resolves.toBeInstanceOf(GatewayPolicy);
+  });
+
+  it("checks project pins before any network I/O, and requires exactly one of a project and a repository", async () => {
+    let built = 0;
+    const counting = async (p: Policy | undefined) => {
+      if (p !== undefined) throw new Error("a pin's policy was built");
+      built++;
+      return v;
+    };
+    const DIGEST = "sha256:" + "ab".repeat(32);
+    for (const project of ["tinfoil-inference/m", "tinfoil-inference/m@r1", `tinfoil-inference/m@r1@${DIGEST}`, `tinfoil-inference/m@${DIGEST}`]) {
+      await expect(GatewayPolicy.create(new Map([["m", { project }]]), undefined, fixed(v)), project).resolves.toBeInstanceOf(GatewayPolicy);
+    }
+    const invalid: [unknown, RegExp][] = [
+      [{ project: "tinfoil-inference/m", repo: "tinfoilsh/m" }, /exactly one of a project and a repository/],
+      [{}, /exactly one of a project and a repository/],
+      [{ policy: {} }, /exactly one of a project and a repository/],
+      [{ project: "evil/m", policy: {} }, /must belong to tinfoil-inference\//],
+      [{ project: "tinfoilsh/m" }, /must belong to tinfoil-inference\//],
+      [{ project: "evil/m" }, /must belong to tinfoil-inference\//],
+      [{ project: "tinfoil-inferencex/m" }, /must belong to tinfoil-inference\//],
+      [{ project: 7 }, /must belong to tinfoil-inference\//],
+      [{ project: "tinfoil-inference/m@@" }, /model "m"/],
+      [{ project: "tinfoil-inference/" }, /model "m"/],
+      [null, /must be an object/],
+    ];
+    for (const [pin, message] of invalid) {
+      const err = await GatewayPolicy.create(new Map([["m", pin as never]]), undefined, counting).catch((e: unknown) => e);
+      expect(err, JSON.stringify(pin)).toBeInstanceOf(ConfigurationError);
+      expect((err as Error).message, JSON.stringify(pin)).toMatch(message);
+    }
+    // Each call built the gateway's verifier only: every invalid pin failed before its own was built.
+    expect(built).toBe(invalid.length);
   });
 
   it("checks the gateway's policy even when every pin sets its own", async () => {
@@ -268,6 +301,44 @@ describe("GatewayPolicy", () => {
     const other = await GatewayPolicy.create(new Map([["swapped", { repo: "tinfoilsh/swapped" }]]), undefined, fixed(v));
     expect(() => other.resolve("swapped", catalog)).toThrow(AttestationError);
     expect(() => other.resolve("swapped", catalog)).toThrow(/expected repository "tinfoilsh\/swapped", gateway offered "tinfoilsh\/other"/);
+  });
+
+  it("resolves a model pinned to a project against the complete pinned reference, under the pin's policy, and only from that project", async () => {
+    const pinned = verifier("cd".repeat(32));
+    const pinPolicy = { freshnessMaxAgeMs: 1 };
+    const ref = `tinfoil-inference/pinned@r1@sha256:${"ab".repeat(32)}`;
+    const policy = await GatewayPolicy.create(
+      new Map([
+        ["pinned", { project: ref, policy: pinPolicy }],
+        ["inherits", { project: "tinfoil-inference/inherits" }],
+        ["repository", { project: "tinfoil-inference/repository" }],
+        ["swapped", { project: "tinfoil-inference/swapped" }],
+      ]),
+      undefined,
+      async (p) => (p === pinPolicy ? pinned : v),
+    );
+    const hosts = ["a.example"];
+    const catalog = catalogOf({
+      pinned: { repo: "tinfoilsh/pinned", project: "tinfoil-inference/pinned", hosts },
+      inherits: { repo: "", project: "tinfoil-inference/inherits", hosts },
+      repository: { repo: "tinfoilsh/repository", hosts },
+      swapped: { repo: "tinfoilsh/swapped", project: "tinfoil-inference/other", hosts },
+    });
+    const resolved = policy.resolve("pinned", catalog);
+    expect(resolved).toEqual({ hosts, replica: { ref, model: "pinned" } });
+    // The revision and digest are kept, and the project names its namespace only.
+    expect(replicaPin(resolved.replica)).toEqual({ project: ref });
+    expect(policy.verifierFor(resolved.replica)).toBe(pinned);
+    const inherits = policy.resolve("inherits", catalog).replica;
+    expect(replicaPin(inherits)).toEqual({ project: "tinfoil-inference/inherits" });
+    expect(policy.verifierFor(inherits)).toBe(v);
+    // An entry that names only a repository has no project to serve the pin from.
+    expect(() => policy.resolve("repository", catalog)).toThrow(ConfigurationError);
+    expect(() => policy.resolve("repository", catalog)).toThrow(/no valid bare tinfoil-inference\/ project/);
+    expect(() => policy.resolve("missing", catalog)).toThrow(ConfigurationError);
+    expect(() => policy.resolve("swapped", catalog)).toThrow(AttestationError);
+    expect(() => policy.resolve("swapped", catalog)).toThrow(/model "swapped": expected project "tinfoil-inference\/swapped", gateway offered "tinfoil-inference\/other"/);
+    expect([...catalog.keys()].filter((model) => policy.serves(model, catalog))).toEqual(["pinned", "inherits"]);
   });
 });
 
@@ -832,6 +903,86 @@ describe("GatewayTransport", () => {
     expect(pins).toEqual([{ repo: "", project: "tinfoil-inference/test" }]);
     expect(g.seen.map((s) => s.enclave)).toEqual(["https://only.example"]);
     expect(t.replicas()[0]).toMatchObject({ host: "only.example", reference: "tinfoil-inference/test", pinnedModel: MODEL, models: [MODEL] });
+  });
+
+  it("verifies a model pinned to a project against the complete reference, and fails before the body is sent when the replica doesn't match it", async () => {
+    const ref = `tinfoil-inference/test@r2@sha256:${"cd".repeat(32)}`;
+    const pins: Pin[] = [];
+    // The replicas serve this config; a pin of another revision or digest doesn't match it.
+    let served = ref;
+    const matching = verifier((document) => {
+      if (pins[pins.length - 1]!.project !== served) throw new Error("config revision or digest does not match the pin");
+      return keyOf(document);
+    }, pins);
+    const g = gateway();
+    const t = transport({
+      policy: await GatewayPolicy.create(new Map([[MODEL, { project: ref }]]), undefined, fixed(matching)),
+      gatewayFetch: g.fetch,
+      catalog: () => catalogOf({ [MODEL]: { repo: "tinfoilsh/test", project: "tinfoil-inference/test", hosts: ["only.example"] } }),
+    });
+    const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY, headers: { "content-type": "application/json" } });
+    expect(res.status).toBe(200);
+    expect(pins).toEqual([{ repo: "", project: ref }]);
+    expect(t.replicas()[0]).toMatchObject({ host: "only.example", reference: ref, pinnedModel: MODEL, models: [MODEL] });
+
+    served = `tinfoil-inference/test@r3@sha256:${"cd".repeat(32)}`;
+    const other = transport({
+      policy: await GatewayPolicy.create(new Map([[MODEL, { project: ref }]]), undefined, fixed(matching)),
+      gatewayFetch: g.fetch,
+      catalog: () => catalogOf({ [MODEL]: { repo: "", project: "tinfoil-inference/test", hosts: ["only.example"] } }),
+    });
+    const sent = g.seen.length;
+    await expect(other.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY, headers: { "content-type": "application/json" } })).rejects.toBeInstanceOf(AttestationError);
+    expect(g.seen).toHaveLength(sent);
+  });
+
+  it("refuses a model pinned to a project once the catalog offers another project, even with a replica cached, without fetching evidence or sending the body", async () => {
+    let project = "tinfoil-inference/test";
+    const documents: string[] = [];
+    const g = gateway();
+    const t = transport({
+      policy: await GatewayPolicy.create(new Map([[MODEL, { project: "tinfoil-inference/test" }]]), undefined, fixed(perHost())),
+      gatewayFetch: g.fetch,
+      catalog: () => catalogOf({ [MODEL]: { repo: "", project, hosts: ["only.example"] } }),
+      documentFetch: async (input) => {
+        documents.push(enclaveOf(input));
+        return new Response(enclaveOf(input));
+      },
+    });
+    const send = () => t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY, headers: { "content-type": "application/json" } });
+    expect((await send()).status).toBe(200);
+    expect(documents).toEqual(["only.example"]);
+    expect(g.seen).toHaveLength(1);
+    project = "tinfoil-inference/other";
+    await expect(send()).rejects.toThrow(AttestationError);
+    await expect(send()).rejects.toThrow(/expected project "tinfoil-inference\/test", gateway offered "tinfoil-inference\/other"/);
+    await expect(t.ensureVerified(MODEL)).rejects.toBeInstanceOf(AttestationError);
+    expect(documents).toEqual(["only.example"]);
+    expect(g.seen).toHaveLength(1);
+  });
+
+  it("verifies a project pin and the unpinned path for the same project independently, each under its own policy", async () => {
+    const pinnedPins: Pin[] = [];
+    const gatewayPins: Pin[] = [];
+    const pinPolicy = { freshnessMaxAgeMs: 1 };
+    const g = gateway();
+    const t = transport({
+      policy: await GatewayPolicy.create(new Map([["pinned", { project: "tinfoil-inference/test", policy: pinPolicy }]]), undefined, async (p) =>
+        p === pinPolicy ? verifier((document) => keyOf(document), pinnedPins) : verifier((document) => keyOf(document), gatewayPins)),
+      gatewayFetch: g.fetch,
+      catalog: () => catalogOf({
+        pinned: { repo: "", project: "tinfoil-inference/test", hosts: ["only.example"] },
+        [MODEL]: { repo: "", project: "tinfoil-inference/test", hosts: ["only.example"] },
+      }),
+    });
+    await t.ensureVerified("pinned");
+    await t.ensureVerified(MODEL);
+    expect(pinnedPins).toEqual([{ repo: "", project: "tinfoil-inference/test" }]);
+    expect(gatewayPins).toEqual([{ repo: "", project: "tinfoil-inference/test" }]);
+    expect(t.replicas().map((r) => [r.host, r.reference, r.pinnedModel])).toEqual([
+      ["only.example", "tinfoil-inference/test", "pinned"],
+      ["only.example", "tinfoil-inference/test", MODEL],
+    ]);
   });
 
   it("refuses a model that a catalog refresh adds unless it is pinned, without contacting a replica", async () => {

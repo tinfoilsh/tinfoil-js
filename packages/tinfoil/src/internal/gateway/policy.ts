@@ -1,7 +1,8 @@
 /**
  * What a model's replicas are verified against, and under which policy: the
- * pin that the caller set for the model, or without one the trusted project
- * that the catalog names. The untrusted catalog supplies the replica hosts.
+ * project or repository that the caller pinned for the model, or without a
+ * pin the trusted project that the catalog names. The untrusted catalog
+ * supplies the replica hosts.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -31,11 +32,11 @@ export function replicaKey(r: Replica): string {
 }
 
 /**
- * What a replica of `r` is verified against: the config registry project
- * that the catalog names for a model without a pin, or the GitHub repository
- * that the caller pinned. A pinned repository names that repository only: a
- * replica that attests through a registry project of the same name doesn't
- * satisfy it, because the two namespaces have unrelated owners.
+ * What a replica of `r` is verified against: a config registry project,
+ * which the caller pinned or the catalog names for a model without a pin, or
+ * a GitHub repository that the caller pinned. Each names its own namespace
+ * only: a replica that attests through the other namespace under the same
+ * name doesn't satisfy it, because the two namespaces have unrelated owners.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -45,7 +46,10 @@ export function replicaPin(r: Omit<Replica, "host">): Pin {
 }
 
 interface ResolvedPin {
-  readonly repo: string;
+  /** Which namespace `ref` belongs to. */
+  readonly kind: "project" | "repo";
+  /** The complete pinned reference. */
+  readonly ref: string;
   readonly verifier: Verifier;
 }
 
@@ -76,26 +80,25 @@ export class GatewayPolicy {
     const verifier = await built(build, policy, "gateway policy");
     const resolved = new Map<string, ResolvedPin>();
     for (const [model, pin] of modelPins ?? []) {
-      if (model.trim() === "" || !pin.repo.startsWith(TRUSTED_REPO_OWNER)) {
-        throw new ConfigurationError(`model pin ${JSON.stringify(model)} repository ${JSON.stringify(pin.repo)} must belong to ${TRUSTED_REPO_OWNER}`);
-      }
+      const { kind, ref } = pinnedReference(model, pin);
       try {
-        parseReference(pin.repo);
+        parseReference(ref);
       } catch (err) {
         throw new ConfigurationError(`model ${JSON.stringify(model)}: ${messageOf(err)}`, { cause: err });
       }
       const pinVerifier = pin.policy === undefined ? verifier : await built(build, pin.policy, `model ${JSON.stringify(model)} policy`);
-      resolved.set(model, { repo: pin.repo, verifier: pinVerifier });
+      resolved.set(model, { kind, ref, verifier: pinVerifier });
     }
     return new GatewayPolicy(resolved, verifier);
   }
 
   /**
    * The replica hosts serving `model` and what they are verified against. A
-   * model without a pin that the catalog names no trusted project for, or a
-   * pinned model that it names no trusted repository for, is a
-   * {@link ConfigurationError}; a catalog that offers a pinned model from
-   * another repository is an {@link AttestationError}.
+   * model without a pin, or pinned to a project, that the catalog names no
+   * trusted project for, or a model pinned to a repository that it names no
+   * trusted repository for, is a {@link ConfigurationError}; a catalog that
+   * offers a pinned model from another project or repository is an
+   * {@link AttestationError}.
    */
   resolve(model: string, catalog: Catalog): { hosts: readonly string[]; replica: Omit<Replica, "host"> } {
     const pin = this.#pins.get(model);
@@ -106,14 +109,23 @@ export class GatewayPolicy {
       }
       return { hosts: entry.hosts, replica: { ref: entry.project, model } };
     }
+    const name = pin.ref.split("@", 1)[0]!;
+    if (pin.kind === "project") {
+      if (!trustedProject(entry)) {
+        throw new ConfigurationError(`model ${JSON.stringify(model)} has no valid bare ${TRUSTED_PROJECT_NAMESPACE} project with replicas in the gateway catalog`);
+      }
+      if (entry.project !== name) {
+        throw new AttestationError(`model ${JSON.stringify(model)}: expected project ${JSON.stringify(name)}, gateway offered ${JSON.stringify(entry.project)}`);
+      }
+      return { hosts: entry.hosts, replica: { ref: pin.ref, model } };
+    }
     if (!trustedRepo(entry)) {
       throw new ConfigurationError(`model ${JSON.stringify(model)} has no valid bare ${TRUSTED_REPO_OWNER} repository with replicas in the gateway catalog`);
     }
-    const repo = pin.repo.split("@", 1)[0]!;
-    if (entry.repo !== repo) {
-      throw new AttestationError(`model ${JSON.stringify(model)}: expected repository ${JSON.stringify(repo)}, gateway offered ${JSON.stringify(entry.repo)}`);
+    if (entry.repo !== name) {
+      throw new AttestationError(`model ${JSON.stringify(model)}: expected repository ${JSON.stringify(name)}, gateway offered ${JSON.stringify(entry.repo)}`);
     }
-    return { hosts: entry.hosts, replica: { ref: pin.repo, model } };
+    return { hosts: entry.hosts, replica: { ref: pin.ref, model } };
   }
 
   /** Whether the policy serves `model` from `catalog`. */
@@ -130,6 +142,31 @@ export class GatewayPolicy {
   verifierFor(r: Omit<Replica, "host">): Verifier {
     return this.#pins.get(r.model)?.verifier ?? this.#verifier;
   }
+}
+
+/**
+ * The reference that `pin` names for `model`: exactly one of a
+ * `tinfoil-inference/` project and a `tinfoilsh/` repository, or a
+ * {@link ConfigurationError}. Untyped callers may pass anything, so the
+ * fields' types are checked too.
+ */
+function pinnedReference(model: string, pin: ModelPin): Pick<ResolvedPin, "kind" | "ref"> {
+  if (model.trim() === "") throw new ConfigurationError("model pin names an empty model");
+  if (typeof pin !== "object" || pin === null) throw new ConfigurationError(`model pin ${JSON.stringify(model)} must be an object`);
+  const { project, repo } = pin;
+  if ((project === undefined) === (repo === undefined)) {
+    throw new ConfigurationError(`model pin ${JSON.stringify(model)} must name exactly one of a project and a repository`);
+  }
+  if (project !== undefined) {
+    if (typeof project !== "string" || !project.startsWith(TRUSTED_PROJECT_NAMESPACE)) {
+      throw new ConfigurationError(`model pin ${JSON.stringify(model)} project ${JSON.stringify(project)} must belong to ${TRUSTED_PROJECT_NAMESPACE}`);
+    }
+    return { kind: "project", ref: project };
+  }
+  if (typeof repo !== "string" || !repo.startsWith(TRUSTED_REPO_OWNER)) {
+    throw new ConfigurationError(`model pin ${JSON.stringify(model)} repository ${JSON.stringify(repo)} must belong to ${TRUSTED_REPO_OWNER}`);
+  }
+  return { kind: "repo", ref: repo };
 }
 
 /** A verifier for `policy` under the public registry, whose config trust a gateway can't change. */
