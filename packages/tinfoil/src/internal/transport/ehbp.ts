@@ -161,12 +161,15 @@ async function sealedFetch(identity: Identity, send: Fetch, input: string | URL 
   }
   await rejectKeyMismatch(response);
   if (response.headers.has(PROTOCOL.RESPONSE_NONCE_HEADER)) {
+    // Opening reads the body until its first chunk authenticates, so a read
+    // that the caller's abort ended is the caller's cancellation.
     try {
       const opened = await identity.decryptResponseWithContext(response, sealed.context);
       recoveryContexts.set(opened, sealed.context);
       return opened;
     } catch (err) {
       await response.body?.cancel().catch(() => {});
+      if (request.signal.aborted) throw err;
       throw new NetworkError(`failed to open the response: ${messageOf(err)}`, { cause: err });
     }
   }
