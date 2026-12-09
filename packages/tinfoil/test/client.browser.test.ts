@@ -144,32 +144,22 @@ describe("EnclaveHTTPClient in a browser", () => {
     await expect(client.fetch("https://other.example/echo")).rejects.toThrow(/client is bound to enclave/);
   });
 
-  it("seals requests to a key in the MLKEM768-X25519 format with that KEM, and opens the responses", async () => {
+  /** Seals an echo request to an MLKEM768-X25519 peer whose key `endorse` puts in the document, and checks that it was sealed with that KEM and opens. */
+  async function sealsToHybrid(endorse: (hybridKey: string) => Verifier): Promise<void> {
     const hybrid = await createEhbpPeer((seen) => ({ body: JSON.stringify({ sealed: seen.sealed, text: new TextDecoder().decode(seen.body) }) }), 0x647a);
     const network = recordingFetch(fetchOf(hybrid));
-    const client = await createEnclaveHTTPClient(
-      ENCLAVE,
-      { kind: "repoPin", repo: "tinfoilsh/repo" },
-      {},
-      { ...seams(), ehbp: { fetch: network.fetch }, verifier: verifier(hybrid.publicKeyHex, KEY_MLKEM768_X25519_HPKE_V1_FORMAT) },
-    );
+    const client = await createEnclaveHTTPClient(ENCLAVE, { kind: "repoPin", repo: "tinfoilsh/repo" }, {}, { ...seams(), ehbp: { fetch: network.fetch }, verifier: endorse(hybrid.publicKeyHex) });
     const res = await client.fetch(`https://${ENCLAVE}/echo`, { method: "POST", body: "a post-quantum prompt" });
     expect(await res.json()).toEqual({ sealed: true, text: "a post-quantum prompt" });
     expect(network.seen[0]!.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER)).toMatch(/^[0-9a-f]{2240}$/);
+  }
+
+  it("seals requests to a key in the MLKEM768-X25519 format with that KEM, and opens the responses", async () => {
+    await sealsToHybrid((key) => verifier(key, KEY_MLKEM768_X25519_HPKE_V1_FORMAT));
   });
 
   it("seals to the hpke-pq key with MLKEM768-X25519 when the document also endorses an X25519 hpke key", async () => {
-    const hybrid = await createEhbpPeer((seen) => ({ body: JSON.stringify({ sealed: seen.sealed, text: new TextDecoder().decode(seen.body) }) }), 0x647a);
-    const network = recordingFetch(fetchOf(hybrid));
-    const client = await createEnclaveHTTPClient(
-      ENCLAVE,
-      { kind: "repoPin", repo: "tinfoilsh/repo" },
-      {},
-      { ...seams(), ehbp: { fetch: network.fetch }, verifier: verifier(peer.publicKeyHex, KEY_X25519_HPKE_V1_FORMAT, hybrid.publicKeyHex) },
-    );
-    const res = await client.fetch(`https://${ENCLAVE}/echo`, { method: "POST", body: "a post-quantum prompt" });
-    expect(await res.json()).toEqual({ sealed: true, text: "a post-quantum prompt" });
-    expect(network.seen[0]!.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER)).toMatch(/^[0-9a-f]{2240}$/);
+    await sealsToHybrid((key) => verifier(peer.publicKeyHex, KEY_X25519_HPKE_V1_FORMAT, key));
   });
 
   it("sends sealed requests through the fetch option under the default mode, and refuses it with the TLS mode before any I/O", async () => {

@@ -30,10 +30,6 @@ let tls: TlsServer;
 let ehbp: EhbpServer;
 let sseEnded = false;
 
-/** An X25519 key that no test peer holds, for documents whose HPKE key a test doesn't use. */
-const NO_PEER_HPKE = "cd".repeat(32);
-
-/** A verifier whose documents endorse `keys`: an X25519 `hpke` key of no peer unless `hpke` names one. */
 function verifier(keys: { tls?: string; hpke?: string }): Verifier {
   return {
     checkPinVerifiability: ({ repo = "" }: { repo?: string }) => {
@@ -42,12 +38,12 @@ function verifier(keys: { tls?: string; hpke?: string }): Verifier {
     verifyV3At: async () => {
       const material = [
         ...(keys.tls === undefined ? [] : [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: keys.tls }]),
-        { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: keys.hpke ?? NO_PEER_HPKE },
+        ...(keys.hpke === undefined ? [] : [{ id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: keys.hpke }]),
       ];
       return verifiedReport({
         cryptoMaterial: material.map((m) => ({ ...m })),
         tlsPublicKeyFP: keys.tls,
-        hpkePublicKey: keys.hpke ?? NO_PEER_HPKE,
+        hpkePublicKey: keys.hpke,
         codeDigest: "11".repeat(32),
         freshnessExpiresAt: new Date(Date.now() + 60_000),
       });

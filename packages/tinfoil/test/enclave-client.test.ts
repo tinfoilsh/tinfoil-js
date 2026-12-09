@@ -31,25 +31,21 @@ const runtimeFetch: Fetch = globalThis.fetch.bind(globalThis);
 /** A trust that the test verifiers ignore, as a caller-authorized config needs no pin. */
 const AUTHORIZED: Trust = { kind: "authorizedBy", authorize: () => undefined };
 
-/** An X25519 key that no test peer holds, for documents whose HPKE key a test doesn't use. */
-const NO_PEER_HPKE = "cd".repeat(32);
-
 /**
  * A verifier whose verifications carry the given keys; `keys` is read per
  * verification so a test can rotate them. The `hpke` key is in the X25519
- * format unless `hpkeFormat` names another, is {@link NO_PEER_HPKE} when
- * `hpke` is undefined, and is left out when `hpke` is null. An `hpke-pq`
+ * format unless `hpkeFormat` names another. An `hpke-pq`
  * item is added when `hpkePQ` is set, in the MLKEM768-X25519 format unless
  * `hpkePQFormat` names another.
  */
-function verifier(keys: () => { tls?: string; hpke?: string | null; hpkeFormat?: string; hpkePQ?: string; hpkePQFormat?: string }): Verifier {
+function verifier(keys: () => { tls?: string; hpke?: string; hpkeFormat?: string; hpkePQ?: string; hpkePQFormat?: string }): Verifier {
   return {
     checkPinVerifiability: ({ repo = "" }: { repo?: string }) => {
       if (repo.includes(" ")) throw new UsageError(`bad repo ${repo}`);
     },
     verifyV3At: async () => {
       const k = keys();
-      const hpke = k.hpke === null ? undefined : (k.hpke ?? NO_PEER_HPKE);
+      const hpke = k.hpke;
       const hpkeFormat = k.hpkeFormat ?? KEY_X25519_HPKE_V1_FORMAT;
       const pqFormat = k.hpkePQFormat ?? KEY_MLKEM768_X25519_HPKE_V1_FORMAT;
       const material = [
@@ -720,7 +716,7 @@ describe("HPKE key formats", () => {
     await hybrid.close();
   });
 
-  type Keys = { hpke?: string | null; hpkeFormat?: string; hpkePQ?: string; hpkePQFormat?: string };
+  type Keys = { hpke?: string; hpkeFormat?: string; hpkePQ?: string; hpkePQFormat?: string };
 
   const ehbpClient = (server: EhbpServer, keys: Keys, network: Fetch) =>
     createEnclaveHTTPClient(
@@ -794,18 +790,33 @@ describe("HPKE key formats", () => {
     expect(ehbp.seen.length).toBe(before.x25519);
   });
 
-  it("rejects an hpke-pq item in the X25519 or an unknown format, or a document without an hpke item, under either transport", async () => {
+  it("rejects an hpke-pq item in the X25519 or an unknown format under either transport", async () => {
     const viaTLS = (keys: Keys) =>
       createEnclaveHTTPClient(tls.host, AUTHORIZED, { transport: { kind: "tls" } }, { verifier: verifier(() => ({ tls: TEST_PIN, ...keys })), documentFetch: documents().fetch, tls: { ca: TEST_CERT }, sleep: async () => {} });
     for (const [keys, want] of [
       [{ hpkePQ: ehbp.publicKeyHex, hpkePQFormat: KEY_X25519_HPKE_V1_FORMAT }, /^attestation error: crypto_material item "hpke-pq" has format "https:\/\/tinfoil\.sh\/key\/x25519-hpke\/v1", want "https:\/\/tinfoil\.sh\/key\/mlkem768-x25519-hpke\/v1"/],
       [{ hpkePQ: hybrid.publicKeyHex, hpkePQFormat: "https://example.com/key/other-hpke/v1" }, /^attestation error: crypto_material item "hpke-pq" has format "https:\/\/example\.com\/key\/other-hpke\/v1"/],
-      [{ hpke: null, hpkePQ: hybrid.publicKeyHex }, /^attestation error: document endorses no "hpke" key/],
     ] as const) {
       await expect(viaTLS(keys), JSON.stringify(keys.hpkePQFormat)).rejects.toThrow(want);
       const network = recordingFetch(runtimeFetch);
       await expect(ehbpClient(hybrid, keys, network.fetch)).rejects.toThrow(want);
       expect(network.seen).toHaveLength(0);
+    }
+  });
+
+  it("rejects a document without an hpke item under EHBP, with or without an hpke-pq item, and accepts it under TLS, sending nothing over EHBP", async () => {
+    for (const keys of [{}, { hpkePQ: hybrid.publicKeyHex }]) {
+      const network = recordingFetch(runtimeFetch);
+      const err = await ehbpClient(hybrid, keys, network.fetch)
+        .then((client) => client.fetch(`${hybrid.origin}/echo`, { method: "POST", body: "prompt" }))
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AttestationError);
+      expect((err as Error).message).toMatch(/document endorses no "hpke" key; cannot use the EHBP transport mode/);
+      expect(network.seen).toHaveLength(0);
+
+      const pinned = await createEnclaveHTTPClient(tls.host, AUTHORIZED, { transport: { kind: "tls" } }, { verifier: verifier(() => ({ tls: TEST_PIN, ...keys })), documentFetch: documents().fetch, tls: { ca: TEST_CERT } });
+      expect(JSON.parse(await (await pinned.fetch(`https://${tls.host}/echo`)).text())).toMatchObject({ path: "/echo" });
+      await pinned.close();
     }
   });
 

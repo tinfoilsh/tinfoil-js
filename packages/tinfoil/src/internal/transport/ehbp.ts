@@ -77,13 +77,15 @@ export function checkEHBP(request: RequestShape): void {
  * The attested key that bodies are sealed to, with the id of the item that
  * endorses it and its format: the `hpke-pq` key when the document endorses
  * one, since every runtime that the SDK supports implements
- * MLKEM768-X25519, and the `hpke` key otherwise.
+ * MLKEM768-X25519, and the `hpke` key otherwise. A document without an
+ * `hpke` key has none, even when it endorses an `hpke-pq` key.
  */
 function sealingKey(v: VerifiedFacts): { id: string; key: string; format: string | undefined } | undefined {
+  const key = v.hpkePublicKey;
+  if (key === undefined) return undefined;
   const pq = v.hpkePQPublicKey;
   if (pq !== undefined) return { id: CRYPTO_MATERIAL_ID_HPKE_PQ, key: pq, format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT };
-  const key = v.hpkePublicKey;
-  return key === undefined ? undefined : { id: CRYPTO_MATERIAL_ID_HPKE, key, format: v.hpkePublicKeyFormat };
+  return { id: CRYPTO_MATERIAL_ID_HPKE, key, format: v.hpkePublicKeyFormat };
 }
 
 /** A mode that seals bodies to the HPKE key the current verification attests and sends them with `options.fetch`. */
@@ -94,7 +96,7 @@ export function ehbpMode(options: EHBPOptions = {}): Mode {
     validateRequest: checkEHBP,
     async bind(v: VerifiedFacts): Promise<BoundFetch> {
       const sealing = sealingKey(v);
-      if (sealing === undefined) throw new AttestationError("document endorses no HPKE key; cannot use the EHBP transport mode (use the TLS transport mode)");
+      if (sealing === undefined) throw new AttestationError(`document endorses no ${JSON.stringify(CRYPTO_MATERIAL_ID_HPKE)} key; cannot use the EHBP transport mode (use the TLS transport mode)`);
       const { id, key, format } = sealing;
       const kem = format === undefined ? undefined : KEM_OF_FORMAT.get(format);
       if (kem === undefined) throw new AttestationError(`HPKE public key ${JSON.stringify(id)} has unknown format ${JSON.stringify(format)}`);

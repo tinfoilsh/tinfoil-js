@@ -285,15 +285,15 @@ function isUsageErrorByName(err: unknown): boolean {
 }
 
 /**
- * Requires the keys that a transport binds traffic to: the TLS key, and the
- * `hpke` key in either HPKE key format. An `hpke-pq` key is optional, and
- * only in the MLKEM768-X25519 format.
+ * Requires the keys that a transport binds traffic to: the TLS key, an
+ * `hpke` key, when the document endorses one, in either HPKE key format,
+ * and an `hpke-pq` key, when it endorses one, in the MLKEM768-X25519
+ * format. The EHBP transport requires the `hpke` key itself.
  */
 function validateTransportKeys(v: VerifiedFacts): void {
   keyFormat(v, CRYPTO_MATERIAL_ID_TLS, [KEY_SPKI_FP_SHA256_V1_FORMAT]);
   if (v.tlsPublicKeyFP === undefined) throw new AttestationError(`document endorses no ${JSON.stringify(CRYPTO_MATERIAL_ID_TLS)} key`);
   keyFormat(v, CRYPTO_MATERIAL_ID_HPKE, [KEY_X25519_HPKE_V1_FORMAT, KEY_MLKEM768_X25519_HPKE_V1_FORMAT]);
-  if (v.hpkePublicKey === undefined) throw new AttestationError(`document endorses no ${JSON.stringify(CRYPTO_MATERIAL_ID_HPKE)} key`);
   keyFormat(v, CRYPTO_MATERIAL_ID_HPKE_PQ, [KEY_MLKEM768_X25519_HPKE_V1_FORMAT]);
 }
 

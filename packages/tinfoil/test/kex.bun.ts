@@ -60,10 +60,9 @@ function verifier(): Verifier {
     checkPinVerifiability: () => {},
     verifyV3At: async () =>
       verifiedReport({
-        cryptoMaterial: [{ id: "tls", format: "https://tinfoil.sh/key/spki-fp-sha256/v1", data: PIN }, { id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: "cd".repeat(32) }],
+        cryptoMaterial: [{ id: "tls", format: "https://tinfoil.sh/key/spki-fp-sha256/v1", data: PIN }],
         tlsPublicKeyFP: PIN,
-        hpkePublicKey: "cd".repeat(32),
-        hpkePublicKeyFormat: "https://tinfoil.sh/key/x25519-hpke/v1",
+        hpkePublicKey: undefined,
         freshnessExpiresAt: new Date(Date.now() + 60_000),
       }),
   } as unknown as Verifier;

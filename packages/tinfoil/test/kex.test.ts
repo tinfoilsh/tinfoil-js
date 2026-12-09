@@ -61,10 +61,9 @@ function verifier(): Verifier {
     checkPinVerifiability: () => {},
     verifyV3At: async () =>
       verifiedReport({
-        cryptoMaterial: [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: TEST_PIN }, { id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: "cd".repeat(32) }],
+        cryptoMaterial: [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: TEST_PIN }],
         tlsPublicKeyFP: TEST_PIN,
-        hpkePublicKey: "cd".repeat(32),
-        hpkePublicKeyFormat: "https://tinfoil.sh/key/x25519-hpke/v1",
+        hpkePublicKey: undefined,
         codeDigest: "11".repeat(32),
         freshnessExpiresAt: new Date(Date.now() + 60_000),
       }),

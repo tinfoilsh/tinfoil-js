@@ -48,11 +48,10 @@ async function until(cond: () => boolean, ms = 5_000): Promise<void> {
 
 function verification(fp: string): VerifiedFacts {
   return {
-    cryptoMaterial: [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: fp }, { id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: "cd".repeat(32) }],
+    cryptoMaterial: [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: fp }],
     cryptoMaterialData: (id: string) => (id === "tls" ? fp : undefined),
     tlsPublicKeyFP: fp,
-    hpkePublicKey: "cd".repeat(32),
-    hpkePublicKeyFormat: "https://tinfoil.sh/key/x25519-hpke/v1",
+    hpkePublicKey: undefined,
     freshnessExpiresAt: new Date(Date.now() + 60_000),
   } as unknown as VerifiedFacts;
 }

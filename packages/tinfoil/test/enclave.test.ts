@@ -203,16 +203,14 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
     expect((malformedErr as Error).message).toMatch(/^attestation error: crypto_material item "hpke" has format ".*", want "https:\/\/tinfoil.sh\/key\/x25519-hpke\/v1" or "https:\/\/tinfoil.sh\/key\/mlkem768-x25519-hpke\/v1"$/);
   });
 
-  it("rejects a document that endorses no HPKE key, and a TLS key in another format", async () => {
+  it("accepts a document that endorses no HPKE key, with or without an hpke-pq key, and rejects a TLS key in another format", async () => {
     const later = new Date(golden.at.getTime() + 60_000);
     const { fetch } = serving([() => new Response(golden.document)]);
-    for (const material of [
-      [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }],
-      [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }, { id: "hpke-pq", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: "cd".repeat(1216) }],
-    ]) {
-      const noHpke = await (await Enclave.create(config({ fetch, verifier: stubVerifier(material, later) }))).verifyDocument(golden.document, golden.nonce).catch((e: unknown) => e);
-      expect(noHpke).toBeInstanceOf(AttestationError);
-      expect((noHpke as Error).message).toBe('attestation error: document endorses no "hpke" key');
+    const tls = { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) };
+    for (const material of [[tls], [tls, { id: "hpke-pq", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: "cd".repeat(1216) }]]) {
+      const v = (await (await Enclave.create(config({ fetch, verifier: stubVerifier(material, later) }))).verify()).verifiedFacts;
+      expect(v.tlsPublicKeyFP).toBe("ab".repeat(32));
+      expect(v.hpkePublicKey).toBeUndefined();
     }
 
     const oddTls = stubVerifier([{ id: "tls", format: "https://example.com/other", data: "x" }], later);
@@ -245,7 +243,7 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
   });
 
   it("rejects a verification whose freshness window is already closed", async () => {
-    const expired = stubVerifier([{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }, { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: "cd".repeat(32) }], golden.at);
+    const expired = stubVerifier([{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }], golden.at);
     const { fetch } = serving([() => new Response(golden.document)]);
     await expect((await Enclave.create(config({ fetch, verifier: expired }))).verifyDocument(golden.document, golden.nonce)).rejects.toThrow(/freshness witnesses have expired/);
   });

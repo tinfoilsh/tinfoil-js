@@ -93,7 +93,9 @@ describe("ehbpMode", () => {
   const mode = ehbpMode();
 
   it("binds to the attested HPKE key and rejects its absence or a malformed one", async () => {
-    await expect(mode.bind(verification(undefined))).rejects.toThrow(/document endorses no HPKE key; cannot use the EHBP transport mode/);
+    await expect(mode.bind(verification(undefined))).rejects.toThrow(/document endorses no "hpke" key; cannot use the EHBP transport mode/);
+    // An hpke-pq key alone gives EHBP nothing to seal to.
+    await expect(mode.bind({ ...verification(undefined), hpkePQPublicKey: "ab".repeat(1216) } as VerifiedFacts)).rejects.toThrow(/document endorses no "hpke" key/);
     await expect(mode.bind(verification("zz"))).rejects.toBeInstanceOf(AttestationError);
     await expect(mode.bind(verification("ab".repeat(16)))).rejects.toThrow(/failed to parse HPKE public key/);
     await expect(mode.bind(verification(server.publicKeyHex, "https://example.com/key/other-hpke/v1"))).rejects.toThrow(/^attestation error: HPKE public key "hpke" has unknown format/);
