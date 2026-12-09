@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT } from "../src/document/document.js";
+import { KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT } from "../src/document/document.js";
 import type { ExpectedTdx, SevSnpMeasurement } from "../src/measurement.js";
 import { copyVerifiedFacts, cryptoMaterialData, verifiedFactsOf, type VerifiedFactsFields } from "../src/verification.js";
 
@@ -119,6 +119,19 @@ describe("VerifiedFacts", () => {
     const none = verifiedFactsOf({ ...f, cryptoMaterial: [{ id: "tls", format: "https://example.invalid/other", data: "x" }] });
     expect(none.tlsPublicKeyFP).toBeUndefined();
     expect(none.hpkePublicKey).toBeUndefined();
+    expect(none.hpkePublicKeyFormat).toBeUndefined();
+  });
+
+  it("reads the HPKE key in either HPKE key format, with its format, and no key in another format", () => {
+    const f = fields().fields;
+    const tls = { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "fp" };
+    expect(makeVerification().v.hpkePublicKeyFormat).toBe(KEY_X25519_HPKE_V1_FORMAT);
+    const hybrid = verifiedFactsOf({ ...f, cryptoMaterial: [tls, { id: "hpke", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: "pq" }] });
+    expect(hybrid.hpkePublicKey).toBe("pq");
+    expect(hybrid.hpkePublicKeyFormat).toBe(KEY_MLKEM768_X25519_HPKE_V1_FORMAT);
+    const other = verifiedFactsOf({ ...f, cryptoMaterial: [tls, { id: "hpke", format: "https://example.invalid/kem", data: "zz" }] });
+    expect(other.hpkePublicKey).toBeUndefined();
+    expect(other.hpkePublicKeyFormat).toBeUndefined();
   });
 
   it("leaves optional facts undefined when not established", () => {

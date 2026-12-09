@@ -17,8 +17,8 @@ export interface EhbpServer {
   close(): Promise<void>;
 }
 
-export async function startEhbpServer(route: (seen: Seen) => Reply | Promise<Reply>): Promise<EhbpServer> {
-  const peer = await createEhbpPeer(route);
+export async function startEhbpServer(route: (seen: Seen) => Reply | Promise<Reply>, kemId?: number): Promise<EhbpServer> {
+  const peer = await createEhbpPeer(route, kemId);
 
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];

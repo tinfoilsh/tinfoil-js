@@ -13,7 +13,7 @@ import { VerifiedEnclave } from "../src/internal/verified.js";
 import { verifiedReport } from "./helpers/report.js";
 import type { Fetch } from "../src/options.js";
 import { dangerousTestOnlyVerifier } from "../../verifier/conformance/testing.js";
-import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, UsageError, VerificationError, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
+import { KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, UsageError, VerificationError, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
 import { ReportBuilder } from "../../verifier/src/report.js";
 import { conformanceAvailable, inputBytes, loadFixture, vectorsTitle, type ConformanceFixture } from "../../verifier/test/helpers/conformance.js";
 import { clockOf, rootsOf } from "../../verifier/test/helpers/verify.js";
@@ -76,13 +76,16 @@ function gated(document: Uint8Array<ArrayBuffer>): { fetch: Fetch; urls: string[
 
 const noSleep = { slept: [] as number[], sleep: async (ms: number): Promise<void> => void noSleep.slept.push(ms) };
 
+const HPKE_FORMATS: readonly string[] = [KEY_X25519_HPKE_V1_FORMAT, KEY_MLKEM768_X25519_HPKE_V1_FORMAT];
+
 /** A verifier whose verification carries only the given crypto material, for the transport-key rules. */
 function stubVerifier(material: { id: string; format: string; data: string }[], expiresAt: Date): Verifier {
   const verification = {
     cryptoMaterial: material.map((m) => ({ ...m })),
     cryptoMaterialData: (id: string, format: string) => material.find((m) => m.id === id && m.format === format)?.data,
     tlsPublicKeyFP: material.find((m) => m.id === "tls" && m.format === KEY_SPKI_FP_SHA256_V1_FORMAT)?.data,
-    hpkePublicKey: material.find((m) => m.id === "hpke" && m.format === KEY_X25519_HPKE_V1_FORMAT)?.data,
+    hpkePublicKey: material.find((m) => m.id === "hpke" && HPKE_FORMATS.includes(m.format))?.data,
+    hpkePublicKeyFormat: material.find((m) => m.id === "hpke" && HPKE_FORMATS.includes(m.format))?.format,
     freshnessExpiresAt: new Date(expiresAt.getTime()),
   } as unknown as VerifiedFacts;
   return {
@@ -196,7 +199,7 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
     const malformed = await Enclave.create(config({ fetch: serving([() => new Response(badHpke.document)]).fetch, verifier: badHpke.verifier, nonce: () => badHpke.nonce, clock: () => badHpke.at }));
     const malformedErr = await malformed.verifyDocument(badHpke.document, badHpke.nonce).catch((e: unknown) => e);
     expect(malformedErr).toBeInstanceOf(AttestationError);
-    expect((malformedErr as Error).message).toMatch(/^attestation error: crypto_material item "hpke" has format ".*", want "https:\/\/tinfoil.sh\/key\/x25519-hpke\/v1"$/);
+    expect((malformedErr as Error).message).toMatch(/^attestation error: crypto_material item "hpke" has format ".*", want "https:\/\/tinfoil.sh\/key\/x25519-hpke\/v1" or "https:\/\/tinfoil.sh\/key\/mlkem768-x25519-hpke\/v1"$/);
   });
 
   it("accepts a document that endorses no HPKE key and rejects a TLS key in another format", async () => {
@@ -211,6 +214,25 @@ describe.skipIf(!conformanceAvailable())(vectorsTitle("Enclave"), () => {
     const err = await (await Enclave.create(config({ fetch, verifier: oddTls }))).verifyDocument(golden.document, golden.nonce).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AttestationError);
     expect((err as Error).message).toMatch(/crypto_material item "tls" has format "https:\/\/example.com\/other"/);
+  });
+
+  it("accepts an HPKE key in either format, keeps an item under another id in an unknown format, and rejects an HPKE key in another format", async () => {
+    const later = new Date(golden.at.getTime() + 60_000);
+    const tls = { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) };
+    const extra = { id: "extra", format: "https://example.com/key/v9", data: "ef".repeat(7) };
+    const { fetch } = serving([() => new Response(golden.document)]);
+    for (const [format, bytes] of [[KEY_X25519_HPKE_V1_FORMAT, 32], [KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1216]] as const) {
+      const hpke = { id: "hpke", format, data: "cd".repeat(bytes) };
+      const v = (await (await Enclave.create(config({ fetch, verifier: stubVerifier([tls, hpke, extra], later) }))).verify()).verifiedFacts;
+      expect(v.hpkePublicKey).toBe(hpke.data);
+      expect(v.hpkePublicKeyFormat).toBe(format);
+      expect(v.cryptoMaterial).toContainEqual(extra);
+    }
+
+    const other = stubVerifier([tls, { id: "hpke", format: "https://example.com/key/other-hpke/v1", data: "cd".repeat(32) }], later);
+    const err = await (await Enclave.create(config({ fetch, verifier: other }))).verifyDocument(golden.document, golden.nonce).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AttestationError);
+    expect((err as Error).message).toMatch(/crypto_material item "hpke" has format "https:\/\/example\.com\/key\/other-hpke\/v1"/);
   });
 
   it("rejects a verification whose freshness window is already closed", async () => {

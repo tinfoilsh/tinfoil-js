@@ -1,4 +1,11 @@
-import { CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type CryptoMaterialItem } from "./document/document.js";
+import {
+  CRYPTO_MATERIAL_ID_HPKE,
+  CRYPTO_MATERIAL_ID_TLS,
+  KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+  KEY_SPKI_FP_SHA256_V1_FORMAT,
+  KEY_X25519_HPKE_V1_FORMAT,
+  type CryptoMaterialItem,
+} from "./document/document.js";
 import { UsageError } from "./errors.js";
 import { cloneExpected, cloneMeasurement, registerHex, type Expected, type Measurement, type Register } from "./measurement.js";
 
@@ -218,9 +225,24 @@ export class VerifiedFacts {
     return this.cryptoMaterialData(CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT);
   }
 
-  /** The endorsed HPKE (x25519) public key, or undefined if the document endorses none in that format. */
+  /**
+   * The endorsed HPKE public key in lowercase hex, or undefined if the
+   * document endorses none in a known HPKE key format. The key is in the
+   * format that {@link hpkePublicKeyFormat} names: a 32-byte X25519 key, or
+   * a 1216-byte MLKEM768-X25519 key.
+   */
   get hpkePublicKey(): string | undefined {
-    return this.cryptoMaterialData(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT);
+    return hpkeKeyItem(this.cryptoMaterial)?.data;
+  }
+
+  /**
+   * The format of {@link hpkePublicKey}, which names the KEM that bodies are
+   * sealed with: {@link KEY_X25519_HPKE_V1_FORMAT} or
+   * {@link KEY_MLKEM768_X25519_HPKE_V1_FORMAT}. Undefined when
+   * {@link hpkePublicKey} is.
+   */
+  get hpkePublicKeyFormat(): string | undefined {
+    return hpkeKeyItem(this.cryptoMaterial)?.format;
   }
 
   /**
@@ -267,6 +289,14 @@ export function copyVerifiedFacts(v: VerifiedFacts): VerifiedFacts {
 /** The data of the first item with the given id and format, or undefined. */
 export function cryptoMaterialData(items: readonly CryptoMaterialItem[], id: string, format: string): string | undefined {
   return items.find((i) => i.id === id && i.format === format)?.data;
+}
+
+/** The HPKE key formats that a document's `hpke` item may carry. */
+const HPKE_KEY_FORMATS: readonly string[] = [KEY_X25519_HPKE_V1_FORMAT, KEY_MLKEM768_X25519_HPKE_V1_FORMAT];
+
+/** @internal The `hpke` item of `items` when its key is in a known HPKE key format, or undefined. */
+export function hpkeKeyItem(items: readonly CryptoMaterialItem[]): CryptoMaterialItem | undefined {
+  return items.find((i) => i.id === CRYPTO_MATERIAL_ID_HPKE && HPKE_KEY_FORMATS.includes(i.format));
 }
 
 /** @internal Freezes a plain object or array and everything reachable through it; byte views and dates are left as they are. */

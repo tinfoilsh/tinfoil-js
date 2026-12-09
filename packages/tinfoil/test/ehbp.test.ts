@@ -23,11 +23,12 @@ import { verifiedReport } from "./helpers/report.js";
 let server: EhbpServer;
 let sseEnded = false;
 
-function verification(hpke: string | undefined): VerifiedFacts {
+function verification(hpke: string | undefined, format: string = KEY_X25519_HPKE_V1_FORMAT): VerifiedFacts {
   return {
-    cryptoMaterial: (hpke === undefined ? [] : [{ id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: hpke }]),
+    cryptoMaterial: (hpke === undefined ? [] : [{ id: "hpke", format, data: hpke }]),
     tlsPublicKeyFP: "ab".repeat(32),
     hpkePublicKey: hpke,
+    hpkePublicKeyFormat: hpke === undefined ? undefined : format,
     freshnessExpiresAt: new Date(Date.now() + 60_000),
   } as unknown as VerifiedFacts;
 }
@@ -95,6 +96,7 @@ describe("ehbpMode", () => {
     await expect(mode.bind(verification(undefined))).rejects.toThrow(/document endorses no HPKE key; cannot use the EHBP transport mode/);
     await expect(mode.bind(verification("zz"))).rejects.toBeInstanceOf(AttestationError);
     await expect(mode.bind(verification("ab".repeat(16)))).rejects.toThrow(/failed to parse HPKE public key/);
+    await expect(mode.bind(verification(server.publicKeyHex, "https://example.com/key/other-hpke/v1"))).rejects.toThrow(/^attestation error: HPKE public key has unknown format/);
     expect(mode.name).toBe("ehbp");
   });
 

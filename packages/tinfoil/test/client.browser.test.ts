@@ -5,7 +5,7 @@
  * is observed chunk by chunk. The enclave is an EHBP peer behind a mocked
  * fetch, since a page can't start a server.
  */
-import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, UsageError, type VerificationReport, type Verifier } from "@tinfoilsh/verifier";
+import { KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, UsageError, type VerificationReport, type Verifier } from "@tinfoilsh/verifier";
 import { Identity, PROTOCOL } from "ehbp";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createEnclaveHTTPClient, EnclaveHTTPClient, resolveTransport, type EnclaveClientSeams } from "../src/enclave-client.js";
@@ -34,13 +34,13 @@ const ENCLAVE = "enclave.example";
 let peer: EhbpPeer;
 let sseEnded = false;
 
-function verifier(hpke: string | undefined): Verifier {
+function verifier(hpke: string | undefined, hpkeFormat: string = KEY_X25519_HPKE_V1_FORMAT): Verifier {
   return {
     checkPinVerifiability: ({ repo = "" }: { repo?: string }) => {
       if (repo === "") throw new UsageError("repo required");
     },
     verifyV3At: async () => {
-      const material = [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }, ...(hpke === undefined ? [] : [{ id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: hpke }])];
+      const material = [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }, ...(hpke === undefined ? [] : [{ id: "hpke", format: hpkeFormat, data: hpke }])];
       return verifiedReport({
         cryptoMaterial: material.map((m) => ({ ...m })),
         tlsPublicKeyFP: "ab".repeat(32),
@@ -136,6 +136,20 @@ describe("EnclaveHTTPClient in a browser", () => {
     const res = await client.fetch(`https://${ENCLAVE}/echo`, { method: "POST", body: "prompt" });
     expect(await res.json()).toEqual({ path: "/echo", sealed: true, text: "prompt" });
     await expect(client.fetch("https://other.example/echo")).rejects.toThrow(/client is bound to enclave/);
+  });
+
+  it("seals requests to a key in the MLKEM768-X25519 format with that KEM, and opens the responses", async () => {
+    const hybrid = await createEhbpPeer((seen) => ({ body: JSON.stringify({ sealed: seen.sealed, text: new TextDecoder().decode(seen.body) }) }), 0x647a);
+    const network = recordingFetch(fetchOf(hybrid));
+    const client = await createEnclaveHTTPClient(
+      ENCLAVE,
+      { kind: "repoPin", repo: "tinfoilsh/repo" },
+      {},
+      { ...seams(), ehbp: { fetch: network.fetch }, verifier: verifier(hybrid.publicKeyHex, KEY_MLKEM768_X25519_HPKE_V1_FORMAT) },
+    );
+    const res = await client.fetch(`https://${ENCLAVE}/echo`, { method: "POST", body: "a post-quantum prompt" });
+    expect(await res.json()).toEqual({ sealed: true, text: "a post-quantum prompt" });
+    expect(network.seen[0]!.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER)).toMatch(/^[0-9a-f]{2240}$/);
   });
 
   it("sends sealed requests through the fetch option under the default mode, and refuses it with the TLS mode before any I/O", async () => {

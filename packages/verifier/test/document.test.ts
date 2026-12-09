@@ -36,11 +36,13 @@ import {
   CRYPTO_MATERIAL_ID_TLS,
   Document,
   InvalidInputError,
+  KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
   KEY_SPKI_FP_SHA256_V1_FORMAT,
   KEY_SPKI_V1_FORMAT,
   KEY_X25519_HPKE_V1_FORMAT,
   NONCE_SIZE,
   parse,
+  parseCryptoMaterial,
   REPORT_DATA_V1_ALGORITHM,
   SEV_SNP_REPORT_V1_FORMAT,
   TDX_QUOTE_V1_FORMAT,
@@ -341,6 +343,37 @@ describe("document parsing", () => {
       expect(tampered).not.toEqual(bytes);
       await expect(parse(tampered, nonce)).rejects.toThrow("cpu_evidence.report_base64");
     });
+  });
+
+  it("checks the data of each known HPKE key format for its exact size", () => {
+    const section = (items: CryptoMaterialItem[]): string =>
+      b64(JSON.stringify({ format: "https://tinfoil.sh/crypto-material/v1", items }));
+    const hpke = (format: string, bytes: number): CryptoMaterialItem => ({ id: CRYPTO_MATERIAL_ID_HPKE, format, data: "ab".repeat(bytes) });
+
+    expect(parseCryptoMaterial(section([hpke(KEY_X25519_HPKE_V1_FORMAT, 32)])).items).toHaveLength(1);
+    const hybrid = parseCryptoMaterial(section([hpke(KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1216)])).items;
+    expect(hybrid).toEqual([hpke(KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1216)]);
+
+    for (const bytes of [32, 1184, 1215, 1217]) {
+      expect(() => parseCryptoMaterial(section([hpke(KEY_MLKEM768_X25519_HPKE_V1_FORMAT, bytes)]))).toThrow(
+        `crypto_material item "hpke" data must be 1216 bytes, got ${bytes}`,
+      );
+    }
+    expect(() => parseCryptoMaterial(section([hpke(KEY_X25519_HPKE_V1_FORMAT, 1216)]))).toThrow(
+      `crypto_material item "hpke" data must be 32 bytes, got 1216`,
+    );
+    expect(() =>
+      parseCryptoMaterial(section([{ id: "hpke", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: "AB".repeat(1216) }])),
+    ).toThrow(`crypto_material item "hpke" data is not lowercase hex`);
+  });
+
+  it("keeps an item under another id in an unknown format, with the generic data rules only", () => {
+    const items: CryptoMaterialItem[] = [
+      { id: CRYPTO_MATERIAL_ID_HPKE, format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: "cd".repeat(1216) },
+      { id: "extra", format: "https://example.com/key/v9", data: "ef".repeat(7) },
+    ];
+    const encoded = b64(JSON.stringify({ format: "https://tinfoil.sh/crypto-material/v1", items }));
+    expect(parseCryptoMaterial(encoded).items).toEqual(items);
   });
 
   it("rejects odd-length or empty data of an unknown key format", async () => {

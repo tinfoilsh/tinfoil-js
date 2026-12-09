@@ -4,7 +4,7 @@
  * accepts, and a {@link VerificationError} carries one for a document that
  * it rejects, so that a caller can show what happened either way.
  */
-import { CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type CryptoMaterialItem } from "./document/document.js";
+import { CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT, type CryptoMaterialItem } from "./document/document.js";
 import { UsageError, type Layer } from "./errors.js";
 import { fromHex, sha256, toHex } from "./internal/bytes.js";
 import { cloneExpected, cloneMeasurement, type Expected, type Measurement } from "./measurement.js";
@@ -17,6 +17,7 @@ import {
   copyVerifiedFacts,
   cryptoMaterialData,
   freezeDeep,
+  hpkeKeyItem,
   measurementJSON,
   rfc3339,
   stringJSON,
@@ -71,7 +72,7 @@ export interface MeasuredFacts {
   readonly cpu?: CPUEvidence;
   /** The SHA-256 fingerprint of the TLS key's SPKI, lowercase hex, that the document endorses, if any. */
   readonly tlsPublicKeyFP?: string;
-  /** The lowercase-hex SHA-256 of the HPKE public key's bytes that the document endorses, if any; never the key itself. */
+  /** The lowercase-hex SHA-256 of the HPKE public key's bytes that the document endorses, in either HPKE key format, if any; never the key itself. */
   readonly hpkePublicKeyFP?: string;
 }
 
@@ -430,7 +431,7 @@ export async function measuredKeys(items: readonly CryptoMaterialItem[]): Promis
   const measured: Mutable<MeasuredFacts> = {};
   const tls = cryptoMaterialData(items, CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT);
   if (tls !== undefined) measured.tlsPublicKeyFP = tls;
-  const hpke = cryptoMaterialData(items, CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT);
+  const hpke = hpkeKeyItem(items)?.data;
   const fp = hpke === undefined ? undefined : await hpkePublicKeyFP(hpke);
   if (fp !== undefined) measured.hpkePublicKeyFP = fp;
   return measured;

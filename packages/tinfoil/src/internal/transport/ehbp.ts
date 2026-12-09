@@ -11,7 +11,7 @@
  * to the caller, or, in a browser, which hides where it leads, failed too.
  * This mode works wherever fetch does, browsers included.
  */
-import type { VerifiedFacts } from "@tinfoilsh/verifier";
+import { KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type VerifiedFacts } from "@tinfoilsh/verifier";
 import { Identity, PROTOCOL, type RequestContext } from "ehbp";
 import { AttestationError, ConfigurationError, messageOf, NetworkError, TinfoilError } from "../../errors.js";
 import type { Fetch } from "../../options.js";
@@ -32,6 +32,16 @@ const RESERVED_HEADERS = ["content-length", "transfer-encoding", "host", PROTOCO
 const REDIRECTED = "the server redirected the request, which a sealed request does not follow";
 
 const MAX_PROBLEM_BYTES = 64 * 1024;
+
+/**
+ * The HPKE KEM that each HPKE key format names: DHKEM(X25519, HKDF-SHA256),
+ * or MLKEM768-X25519 (X-Wing). Every runtime that the SDK supports has both,
+ * since the EHBP library implements them in JavaScript.
+ */
+const KEM_OF_FORMAT: ReadonlyMap<string, number> = new Map([
+  [KEY_X25519_HPKE_V1_FORMAT, 0x0020],
+  [KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 0x647a],
+]);
 
 /** The exchange each opened response came from, for session recovery; held only as long as the response is. */
 const recoveryContexts = new WeakMap<Response, RequestContext>();
@@ -72,12 +82,18 @@ export function ehbpMode(options: EHBPOptions = {}): Mode {
     async bind(v: VerifiedFacts): Promise<BoundFetch> {
       const key = v.hpkePublicKey;
       if (key === undefined) throw new AttestationError("document endorses no HPKE key; cannot use the EHBP transport mode (use the TLS transport mode)");
+      const format = v.hpkePublicKeyFormat;
+      const kem = format === undefined ? undefined : KEM_OF_FORMAT.get(format);
+      if (kem === undefined) throw new AttestationError(`HPKE public key has unknown format ${JSON.stringify(format)}`);
       let identity: Identity;
       try {
+        // The library checks the ML-KEM part of a hybrid key (FIPS 203 Section 7.2) here, before anything is sealed to it.
         identity = await Identity.fromPublicKeyHex(key);
       } catch (err) {
         throw new AttestationError(`failed to parse HPKE public key: ${messageOf(err)}`, { cause: err });
       }
+      // The library picks the KEM by the key's size; the attested format decides it, so the two must agree.
+      if (identity.kemId !== kem) throw new AttestationError(`HPKE public key does not match its format ${JSON.stringify(format)}`);
       return sealedFetchTo(identity, send);
     },
   };

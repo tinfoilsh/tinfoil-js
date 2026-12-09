@@ -43,6 +43,7 @@ const EXPORTS = [
   "KEY_SPKI_FP_SHA256_V1_FORMAT",
   "KEY_SPKI_V1_FORMAT",
   "KEY_X25519_HPKE_V1_FORMAT",
+  "KEY_MLKEM768_X25519_HPKE_V1_FORMAT",
   // measurement
   "REGISTER_SIZE",
   "registerHex",
@@ -72,7 +73,7 @@ const VERIFICATION_PROPERTIES = [
 const REPORT_PROPERTIES = ["steps", "verifiedFacts", "metadata"];
 const FAILED_REPORT_PROPERTIES = ["steps", "partialFacts", "metadata"];
 const REPORT_METHODS = ["clone", "failedStep", "toJSON", "withHost"].sort();
-const VERIFICATION_GETTERS = ["tlsPublicKeyFP", "hpkePublicKey"].sort();
+const VERIFICATION_GETTERS = ["tlsPublicKeyFP", "hpkePublicKey", "hpkePublicKeyFormat"].sort();
 const VERIFICATION_METHODS = ["cryptoMaterialData", "toJSON"].sort();
 
 /** The type-only exports, pinned under the test typecheck: a removed or renamed type fails compilation here. */
