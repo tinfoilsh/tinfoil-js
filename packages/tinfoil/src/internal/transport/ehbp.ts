@@ -191,7 +191,7 @@ async function sealedFetch(identity: Identity, send: Fetch, input: string | URL 
       if (request.signal.aborted) throw err;
       throw classifyEHBP(err, "failed to open the response");
     }
-    const classified = withClassifiedBody(opened);
+    const classified = withClassifiedBody(opened, request.signal);
     recoveryContexts.set(classified, sealed.context);
     return classified;
   }
@@ -218,10 +218,11 @@ function classifyEHBP(err: unknown, what: string): TinfoilError {
 /**
  * `opened` with a body whose EHBP failures, such as a later chunk that does
  * not authenticate, are classified as {@link classifyEHBP} does. Any other
- * error, such as the caller's abort or the runtime's own failure to read,
- * passes through unchanged. Cancelling the body cancels the sealed body.
+ * error, such as the runtime's own failure to read, and any error once
+ * `signal`, the caller's, has aborted, passes through unchanged. Cancelling
+ * the body cancels the sealed body.
  */
-function withClassifiedBody(opened: Response): Response {
+function withClassifiedBody(opened: Response, signal: AbortSignal): Response {
   const source = opened.body;
   if (source === null) return opened;
   const reader = source.getReader();
@@ -231,7 +232,7 @@ function withClassifiedBody(opened: Response): Response {
       try {
         result = await reader.read();
       } catch (err) {
-        controller.error(codeOf(err) === undefined ? err : classifyEHBP(err, "failed to read the response"));
+        controller.error(signal.aborted || codeOf(err) === undefined ? err : classifyEHBP(err, "failed to read the response"));
         return;
       }
       if (result.done) controller.close();

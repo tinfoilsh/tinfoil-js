@@ -297,6 +297,15 @@ describe("ehbpMode", () => {
     await reader.read();
     controller.abort(reason);
     await expect(reader.read()).rejects.toBe(reason);
+
+    // A reason that is itself an EHBP error is still the caller's own, not classified.
+    const ehbpReason = new AeadDecryptFailedError("caller's own reason");
+    const again = new AbortController();
+    const res2 = await bound.fetch(`${server.origin}/sse`, { method: "POST", body: "start", signal: again.signal });
+    const reader2 = res2.body!.getReader();
+    await reader2.read();
+    again.abort(ehbpReason);
+    await expect(reader2.read()).rejects.toBe(ehbpReason);
   });
 
   it("leaves an abort while the fetch waits for the first chunk as the caller's own reason", async () => {
