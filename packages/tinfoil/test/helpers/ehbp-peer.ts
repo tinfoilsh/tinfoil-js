@@ -43,8 +43,9 @@ export interface EhbpPeer {
 
 const utf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 
-export async function createEhbpPeer(route: (seen: Seen) => Reply | Promise<Reply>): Promise<EhbpPeer> {
-  const identity = await Identity.generate();
+/** `kemId` picks the peer's KEM: DHKEM(X25519, HKDF-SHA256) by default, or 0x647a for MLKEM768-X25519. */
+export async function createEhbpPeer(route: (seen: Seen) => Reply | Promise<Reply>, kemId?: number): Promise<EhbpPeer> {
+  const identity = await Identity.generate(kemId);
   const publicKeyHex = await identity.getPublicKeyHex();
   const suite = identity["suite"];
   const seen: Seen[] = [];

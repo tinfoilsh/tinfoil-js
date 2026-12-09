@@ -21,6 +21,7 @@ function verification(hpke: string): VerifiedFacts {
     cryptoMaterial: [{ id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: hpke }],
     tlsPublicKeyFP: "ab".repeat(32),
     hpkePublicKey: hpke,
+    hpkePublicKeyFormat: KEY_X25519_HPKE_V1_FORMAT,
     freshnessExpiresAt: new Date(Date.now() + 60_000),
   } as unknown as VerifiedFacts;
 }

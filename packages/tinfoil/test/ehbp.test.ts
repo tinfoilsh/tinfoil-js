@@ -16,18 +16,19 @@ import { checkEHBP, ehbpMode } from "../src/internal/transport/ehbp.js";
 import { ENCLAVE_URL_HEADER, withEnclaveURL } from "../src/internal/transport/header.js";
 import { withReplay } from "../src/internal/transport/replay.js";
 import { isKeyRejection, KeyedTransport, KeyRejectionError, PeerLacksKeyError, shapeOf } from "../src/internal/transport/transport.js";
-import { KEY_X25519_HPKE_V1_FORMAT, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
+import { KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
 import { paced, startEhbpServer, type EhbpServer, type Reply } from "./helpers/ehbp-server.js";
 import { verifiedReport } from "./helpers/report.js";
 
 let server: EhbpServer;
 let sseEnded = false;
 
-function verification(hpke: string | undefined): VerifiedFacts {
+function verification(hpke: string | undefined, format: string = KEY_X25519_HPKE_V1_FORMAT): VerifiedFacts {
   return {
-    cryptoMaterial: (hpke === undefined ? [] : [{ id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: hpke }]),
+    cryptoMaterial: (hpke === undefined ? [] : [{ id: "hpke", format, data: hpke }]),
     tlsPublicKeyFP: "ab".repeat(32),
     hpkePublicKey: hpke,
+    hpkePublicKeyFormat: hpke === undefined ? undefined : format,
     freshnessExpiresAt: new Date(Date.now() + 60_000),
   } as unknown as VerifiedFacts;
 }
@@ -95,6 +96,7 @@ describe("ehbpMode", () => {
     await expect(mode.bind(verification(undefined))).rejects.toThrow(/document endorses no HPKE key; cannot use the EHBP transport mode/);
     await expect(mode.bind(verification("zz"))).rejects.toBeInstanceOf(AttestationError);
     await expect(mode.bind(verification("ab".repeat(16)))).rejects.toThrow(/failed to parse HPKE public key/);
+    await expect(mode.bind(verification(server.publicKeyHex, "https://example.com/key/other-hpke/v1"))).rejects.toThrow(/^attestation error: HPKE public key has unknown format/);
     expect(mode.name).toBe("ehbp");
   });
 
