@@ -16,7 +16,7 @@ import { KeyedTransport, KeyRejectionError, PeerLacksKeyError, type Mode } from 
 import type { Fetch, OnVerificationAttempt, VerificationAttempt } from "../src/options.js";
 import { createRouterHTTPClient } from "../src/router-client.js";
 import type { Trust } from "../src/trust.js";
-import { KEY_SPKI_FP_SHA256_V1_FORMAT, VerificationError, type SevSnpMeasurement, type VerificationReport, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
+import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, VerificationError, type SevSnpMeasurement, type VerificationReport, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
 import { ReportBuilder } from "../../verifier/src/report.js";
 import { verifiedFactsOf } from "../../verifier/src/verification.js";
 import { TEST_CERT, TEST_PIN } from "./helpers/tls-server.js";
@@ -36,7 +36,10 @@ function passed(tls: string = TEST_PIN, validMs: number = 60_000): VerificationR
     configRepo: "org/repo",
     codeMeasurement: { platform: "sev-snp", launch: new Uint8Array(48).fill(1) },
     enclaveMeasurement: { platform: "sev-snp", launch: new Uint8Array(48).fill(1) },
-    cryptoMaterial: [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: tls }],
+    cryptoMaterial: [
+      { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: tls },
+      { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: "cd".repeat(32) },
+    ],
     freshnessExpiresAt: new Date(Date.now() + validMs),
   });
   return b.passedAll(facts, METADATA);

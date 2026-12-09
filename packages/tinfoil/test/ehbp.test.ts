@@ -96,7 +96,7 @@ describe("ehbpMode", () => {
     await expect(mode.bind(verification(undefined))).rejects.toThrow(/document endorses no HPKE key; cannot use the EHBP transport mode/);
     await expect(mode.bind(verification("zz"))).rejects.toBeInstanceOf(AttestationError);
     await expect(mode.bind(verification("ab".repeat(16)))).rejects.toThrow(/failed to parse HPKE public key/);
-    await expect(mode.bind(verification(server.publicKeyHex, "https://example.com/key/other-hpke/v1"))).rejects.toThrow(/^attestation error: HPKE public key has unknown format/);
+    await expect(mode.bind(verification(server.publicKeyHex, "https://example.com/key/other-hpke/v1"))).rejects.toThrow(/^attestation error: HPKE public key "hpke" has unknown format/);
     expect(mode.name).toBe("ehbp");
   });
 

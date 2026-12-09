@@ -30,7 +30,10 @@ function recording(respond: (url: string) => Response = () => new Response(new U
   };
 }
 
-/** A verifier that endorses a TLS key for every document except one that starts with "bad", recording the documents in `seenDocs`. */
+/** An X25519 key that the documents endorse; no test peer holds it. */
+const HPKE_KEY = "ef".repeat(32);
+
+/** A verifier that endorses a TLS key and an HPKE key for every document except one that starts with "bad", recording the documents in `seenDocs`. */
 function verifier(seenDocs: string[] = [], expiresAt: () => Date = () => new Date(Date.now() + 60_000)): Verifier {
   return {
     checkPinVerifiability: () => undefined,
@@ -39,8 +42,12 @@ function verifier(seenDocs: string[] = [], expiresAt: () => Date = () => new Dat
       seenDocs.push(text);
       if (text.startsWith("bad")) throw new Error("rejected document");
       return verifiedReport({
-        cryptoMaterial: [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: TLS_KEY }],
+        cryptoMaterial: [
+          { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: TLS_KEY },
+          { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: HPKE_KEY },
+        ],
         tlsPublicKeyFP: TLS_KEY,
+        hpkePublicKey: HPKE_KEY,
         codeDigest: "11".repeat(32),
         freshnessExpiresAt: expiresAt(),
       });
@@ -382,7 +389,7 @@ describe("a router client with fetchAttestation and fetchRouterAttestation", () 
         fetchAttestation: attestationRelay("https://app.example/tinfoil", { fetch: net.fetch }),
         fetchRouterAttestation: routerAttestationRelay("https://app.example/tinfoil", { fetch: net.fetch }),
       },
-      { documentFetch: forbidden, routerFetch: forbidden, verifier: verifierWithHPKE() },
+      { documentFetch: forbidden, routerFetch: forbidden, verifier: verifier() },
     );
     expect(client.enclave).toBe("router.example");
     expect(client.baseURL).toBe("https://app.example/proxy/");
@@ -395,15 +402,3 @@ describe("a router client with fetchAttestation and fetchRouterAttestation", () 
   });
 });
 
-/** As {@link verifier}, with an HPKE key, which the EHBP transport needs. */
-function verifierWithHPKE(): Verifier {
-  const base = verifier();
-  return {
-    ...base,
-    verifyV3At: async (...args: Parameters<Verifier["verifyV3At"]>) => {
-      const v = (await base.verifyV3At(...args)).verifiedFacts as unknown as Record<string, unknown>;
-      const hpke = "ef".repeat(32);
-      return verifiedReport({ ...v, hpkePublicKey: hpke, cryptoMaterial: [...(v.cryptoMaterial as object[]), { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: hpke }] });
-    },
-  } as unknown as Verifier;
-}

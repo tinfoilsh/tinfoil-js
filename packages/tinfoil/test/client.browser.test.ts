@@ -34,17 +34,23 @@ const ENCLAVE = "enclave.example";
 let peer: EhbpPeer;
 let sseEnded = false;
 
-function verifier(hpke: string | undefined, hpkeFormat: string = KEY_X25519_HPKE_V1_FORMAT): Verifier {
+/** A verifier whose documents endorse `hpke` in `hpkeFormat`, if set, and an `hpke-pq` key, if `hpkePQ` is set. */
+function verifier(hpke: string | undefined, hpkeFormat: string = KEY_X25519_HPKE_V1_FORMAT, hpkePQ?: string): Verifier {
   return {
     checkPinVerifiability: ({ repo = "" }: { repo?: string }) => {
       if (repo === "") throw new UsageError("repo required");
     },
     verifyV3At: async () => {
-      const material = [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) }, ...(hpke === undefined ? [] : [{ id: "hpke", format: hpkeFormat, data: hpke }])];
+      const material = [
+        { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) },
+        ...(hpke === undefined ? [] : [{ id: "hpke", format: hpkeFormat, data: hpke }]),
+        ...(hpkePQ === undefined ? [] : [{ id: "hpke-pq", format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT, data: hpkePQ }]),
+      ];
       return verifiedReport({
         cryptoMaterial: material.map((m) => ({ ...m })),
         tlsPublicKeyFP: "ab".repeat(32),
         hpkePublicKey: hpke,
+        hpkePQPublicKey: hpkePQ,
         codeDigest: "11".repeat(32),
         freshnessExpiresAt: new Date(Date.now() + 60_000),
       });
@@ -146,6 +152,20 @@ describe("EnclaveHTTPClient in a browser", () => {
       { kind: "repoPin", repo: "tinfoilsh/repo" },
       {},
       { ...seams(), ehbp: { fetch: network.fetch }, verifier: verifier(hybrid.publicKeyHex, KEY_MLKEM768_X25519_HPKE_V1_FORMAT) },
+    );
+    const res = await client.fetch(`https://${ENCLAVE}/echo`, { method: "POST", body: "a post-quantum prompt" });
+    expect(await res.json()).toEqual({ sealed: true, text: "a post-quantum prompt" });
+    expect(network.seen[0]!.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER)).toMatch(/^[0-9a-f]{2240}$/);
+  });
+
+  it("seals to the hpke-pq key with MLKEM768-X25519 when the document also endorses an X25519 hpke key", async () => {
+    const hybrid = await createEhbpPeer((seen) => ({ body: JSON.stringify({ sealed: seen.sealed, text: new TextDecoder().decode(seen.body) }) }), 0x647a);
+    const network = recordingFetch(fetchOf(hybrid));
+    const client = await createEnclaveHTTPClient(
+      ENCLAVE,
+      { kind: "repoPin", repo: "tinfoilsh/repo" },
+      {},
+      { ...seams(), ehbp: { fetch: network.fetch }, verifier: verifier(peer.publicKeyHex, KEY_X25519_HPKE_V1_FORMAT, hybrid.publicKeyHex) },
     );
     const res = await client.fetch(`https://${ENCLAVE}/echo`, { method: "POST", body: "a post-quantum prompt" });
     expect(await res.json()).toEqual({ sealed: true, text: "a post-quantum prompt" });

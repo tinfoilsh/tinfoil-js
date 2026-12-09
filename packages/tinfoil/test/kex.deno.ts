@@ -59,9 +59,10 @@ function client(port: number): Promise<EnclaveHTTPClient> {
     checkPinVerifiability: () => {},
     verifyV3At: async () =>
       verifiedReport({
-        cryptoMaterial: [{ id: "tls", format: "https://tinfoil.sh/key/spki-fp-sha256/v1", data: TEST_PIN }],
+        cryptoMaterial: [{ id: "tls", format: "https://tinfoil.sh/key/spki-fp-sha256/v1", data: TEST_PIN }, { id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: "cd".repeat(32) }],
         tlsPublicKeyFP: TEST_PIN,
-        hpkePublicKey: undefined,
+        hpkePublicKey: "cd".repeat(32),
+        hpkePublicKeyFormat: "https://tinfoil.sh/key/x25519-hpke/v1",
         freshnessExpiresAt: new Date(Date.now() + 60_000),
       }),
   };

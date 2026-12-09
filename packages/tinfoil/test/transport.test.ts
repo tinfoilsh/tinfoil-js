@@ -185,10 +185,11 @@ describe("KeyedTransport", () => {
       verifyV3At: async () => {
         const key = keys();
         return verifiedReport({
-          cryptoMaterial: [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: key }],
+          cryptoMaterial: [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: key }, { id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: "cd".repeat(32) }],
           cryptoMaterialData: (id: string) => (id === "tls" ? key : undefined),
           tlsPublicKeyFP: key,
-          hpkePublicKey: undefined,
+          hpkePublicKey: "cd".repeat(32),
+          hpkePublicKeyFormat: "https://tinfoil.sh/key/x25519-hpke/v1",
           freshnessExpiresAt: new Date(expiresAt.getTime()),
         });
       },

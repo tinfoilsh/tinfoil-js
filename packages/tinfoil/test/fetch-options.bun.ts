@@ -24,9 +24,10 @@ const TIMEOUT_MS = 5_000;
 
 function verification(fp: string): VerifiedFacts {
   return {
-    cryptoMaterial: [{ id: "tls", format: "https://tinfoil.sh/key/spki-fp-sha256/v1", data: fp }],
+    cryptoMaterial: [{ id: "tls", format: "https://tinfoil.sh/key/spki-fp-sha256/v1", data: fp }, { id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: "cd".repeat(32) }],
     tlsPublicKeyFP: fp,
-    hpkePublicKey: undefined,
+    hpkePublicKey: "cd".repeat(32),
+    hpkePublicKeyFormat: "https://tinfoil.sh/key/x25519-hpke/v1",
     freshnessExpiresAt: new Date(Date.now() + 60_000),
   } as unknown as VerifiedFacts;
 }

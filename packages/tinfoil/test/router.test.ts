@@ -38,9 +38,10 @@ const documentFor = (host: string, nonce: Uint8Array): Uint8Array => encode(`${h
 /**
  * A verifier that accepts a document from {@link documentFor} when it
  * answers the nonce that it is verified against and doesn't name one of
- * `rejected`, recording the pin of each verification.
+ * `rejected`, recording the pin of each verification. The document
+ * endorses an X25519 `hpke` key, and an `hpke-pq` key when `hpkePQ` is set.
  */
-function verifier(options: { rejected?: string[]; pins?: Pin[] } = {}): Verifier {
+function verifier(options: { rejected?: string[]; pins?: Pin[]; hpkePQ?: string } = {}): Verifier {
   return {
     checkPinVerifiability: ({ repo = "" }: { repo?: string }) => {
       if (repo === "") throw new UsageError("repo required");
@@ -50,11 +51,17 @@ function verifier(options: { rejected?: string[]; pins?: Pin[] } = {}): Verifier
       const [host, answered] = new TextDecoder().decode(doc).split(" ");
       if (answered !== toHex(nonce)) throw new Error("challenge nonce does not match");
       if (options.rejected?.includes(host!)) throw new Error(`rejected ${host}`);
-      const material = [{ id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: PIN }];
+      const material = [
+        { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: PIN },
+        { id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: "cd".repeat(32) },
+        ...(options.hpkePQ === undefined ? [] : [{ id: "hpke-pq", format: "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1", data: options.hpkePQ }]),
+      ];
       return verifiedReport({
         cryptoMaterial: material.map((m) => ({ ...m })),
         tlsPublicKeyFP: PIN,
-        hpkePublicKey: undefined,
+        hpkePublicKey: "cd".repeat(32),
+        hpkePublicKeyFormat: "https://tinfoil.sh/key/x25519-hpke/v1",
+        hpkePQPublicKey: options.hpkePQ,
         codeDigest: "11".repeat(32),
         freshnessExpiresAt: new Date(Date.now() + 60_000),
       });
@@ -219,9 +226,9 @@ describe("discoverRouter", () => {
   });
 
   it("excludes a candidate whose keys the mode can't use", async () => {
-    // EHBP needs an HPKE key, which the document doesn't endorse.
+    // EHBP seals to the hpke-pq key, whose ML-KEM part fails the FIPS 203 check, and never falls back to the hpke key.
     const routers = proposing(["router.example"]);
-    const transport = await discoverRouter(config({ mode: ehbpMode(), fetchRouterAttestation: routers.fetch }));
+    const transport = await discoverRouter(config({ verifier: verifier({ hpkePQ: "ff".repeat(1216) }), mode: ehbpMode(), fetchRouterAttestation: routers.fetch }));
     expect(transport.enclave().host()).toBe(FALLBACK_ROUTER_HOST);
     expect(routers.calls.map((c) => c.exclude)).toEqual([[], ["router.example"]]);
   });
