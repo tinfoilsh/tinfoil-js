@@ -78,13 +78,19 @@ export function checkEHBP(request: RequestShape): void {
  * endorses it and its format: the `hpke-pq` key when the document endorses
  * one, since every runtime that the SDK supports implements
  * MLKEM768-X25519, and the `hpke` key otherwise. A document without an
- * `hpke` key has none, even when it endorses an `hpke-pq` key.
+ * `hpke` key has none, even when it endorses an `hpke-pq` key. An `hpke-pq`
+ * item in another format is rejected here as well as when the verification
+ * is accepted, so that it can never leave the `hpke` key to be sealed to.
  */
 function sealingKey(v: VerifiedFacts): { id: string; key: string; format: string | undefined } | undefined {
   const key = v.hpkePublicKey;
   if (key === undefined) return undefined;
   const pq = v.hpkePQPublicKey;
   if (pq !== undefined) return { id: CRYPTO_MATERIAL_ID_HPKE_PQ, key: pq, format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT };
+  const other = v.cryptoMaterial.find((i) => i.id === CRYPTO_MATERIAL_ID_HPKE_PQ);
+  if (other !== undefined) {
+    throw new AttestationError(`HPKE public key ${JSON.stringify(CRYPTO_MATERIAL_ID_HPKE_PQ)} has format ${JSON.stringify(other.format)}, want ${JSON.stringify(KEY_MLKEM768_X25519_HPKE_V1_FORMAT)}`);
+  }
   return { id: CRYPTO_MATERIAL_ID_HPKE, key, format: v.hpkePublicKeyFormat };
 }
 

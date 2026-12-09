@@ -96,6 +96,12 @@ describe("ehbpMode", () => {
     await expect(mode.bind(verification(undefined))).rejects.toThrow(/document endorses no "hpke" key; cannot use the EHBP transport mode/);
     // An hpke-pq key alone gives EHBP nothing to seal to.
     await expect(mode.bind({ ...verification(undefined), hpkePQPublicKey: "ab".repeat(1216) } as VerifiedFacts)).rejects.toThrow(/document endorses no "hpke" key/);
+    // An hpke-pq item in another format, which the accessor doesn't return, is rejected rather than leaving the hpke key to be sealed to.
+    for (const format of [KEY_X25519_HPKE_V1_FORMAT, "https://example.com/key/other-hpke/v1"]) {
+      const facts = verification(server.publicKeyHex);
+      const pq = { ...facts, cryptoMaterial: [...facts.cryptoMaterial, { id: "hpke-pq", format, data: server.publicKeyHex }] } as unknown as VerifiedFacts;
+      await expect(mode.bind(pq), format).rejects.toThrow(/^attestation error: HPKE public key "hpke-pq" has format .*, want "https:\/\/tinfoil\.sh\/key\/mlkem768-x25519-hpke\/v1"$/);
+    }
     await expect(mode.bind(verification("zz"))).rejects.toBeInstanceOf(AttestationError);
     await expect(mode.bind(verification("ab".repeat(16)))).rejects.toThrow(/failed to parse HPKE public key/);
     await expect(mode.bind(verification(server.publicKeyHex, "https://example.com/key/other-hpke/v1"))).rejects.toThrow(/^attestation error: HPKE public key "hpke" has unknown format/);

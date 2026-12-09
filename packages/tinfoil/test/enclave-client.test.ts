@@ -700,14 +700,21 @@ describe("EnclaveHTTPClient over EHBP", () => {
 });
 
 describe("HPKE key formats", () => {
-  /** An enclave whose EHBP key is hybrid, and whose key discovery advertises only an X25519 key of another identity. */
+  /**
+   * An enclave whose EHBP key is hybrid, and whose key discovery advertises
+   * an X25519 key config first and then a hybrid one, each of another
+   * identity. It answers `/bad-request` with a plaintext 400.
+   */
   let hybrid: EhbpServer;
   let discovered: Uint8Array;
 
   beforeAll(async () => {
-    discovered = await (await Identity.generate()).marshalConfig();
+    const x25519Config = await (await Identity.generate()).marshalConfig();
+    const hybridConfig = await (await Identity.generate(0x647a)).marshalConfig();
+    discovered = new Uint8Array([...x25519Config, ...hybridConfig]);
     hybrid = await startEhbpServer((seen) => {
       if (seen.path === PROTOCOL.KEYS_PATH) return { plaintext: true, headers: { "content-type": PROTOCOL.KEYS_MEDIA_TYPE }, body: discovered };
+      if (seen.path === "/bad-request") return { plaintext: true, status: 400, body: "bad request" };
       return { headers: { "content-type": "application/json" }, body: JSON.stringify({ path: seen.path, sealed: seen.sealed, text: new TextDecoder().decode(seen.body) }) };
     }, 0x647a);
   });
@@ -837,5 +844,30 @@ describe("HPKE key formats", () => {
     const pinned = await createEnclaveHTTPClient(tls.host, AUTHORIZED, { transport: { kind: "tls" } }, { verifier: verifier(() => ({ tls: TEST_PIN, ...keys })), documentFetch: documents().fetch, tls: { ca: TEST_CERT } });
     expect(JSON.parse(await (await pinned.fetch(`https://${tls.host}/echo`)).text())).toMatchObject({ path: "/echo" });
     await pinned.close();
+  });
+
+  it("never seals to the hpke key after a request sealed to the hpke-pq key fails, the retry after re-verification included", async () => {
+    // The document endorses a hybrid key that the enclave doesn't hold, so that it answers every request sealed to it with a key configuration mismatch.
+    const stale = await (await Identity.generate(0x647a)).getPublicKeyHex();
+    let verified = 0;
+    const network = recordingFetch(runtimeFetch);
+    const client = await createEnclaveHTTPClient(
+      "enclave.example",
+      AUTHORIZED,
+      { transport: { kind: "ehbp", proxyURL: `${hybrid.origin}/`, fetch: network.fetch } },
+      { verifier: verifier(() => (verified++, { tls: "ab".repeat(32), hpke: ehbp.publicKeyHex, hpkePQ: stale })), documentFetch: documents().fetch, sleep: async () => {} },
+    );
+    const err = await client.fetch(`${hybrid.origin}/echo`, { method: "POST", body: "prompt" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AttestationError);
+    expect(verified).toBe(2);
+    const encs = network.seen.map((r) => r.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER));
+    expect(encs).toHaveLength(2);
+    for (const enc of encs) expect(enc).toMatch(/^[0-9a-f]{2240}$/);
+
+    // An error response is handed back as it is, and nothing is sent again.
+    const bad = recordingFetch(runtimeFetch);
+    const answered = await ehbpClient(hybrid, { hpke: ehbp.publicKeyHex, hpkePQ: hybrid.publicKeyHex }, bad.fetch);
+    expect((await answered.fetch(`${hybrid.origin}/bad-request`, { method: "POST", body: "prompt" })).status).toBe(400);
+    expect(bad.seen.map((r) => r.headers.get(PROTOCOL.ENCAPSULATED_KEY_HEADER))).toEqual([expect.stringMatching(/^[0-9a-f]{2240}$/)]);
   });
 });
