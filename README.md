@@ -9,18 +9,16 @@ A TypeScript client for verifiably private AI inference with Tinfoil. It wraps t
 ## Installation
 
 ```bash
-npm install tinfoil@next
+npm install tinfoil
 ```
-
-This README describes the 2.0 API, which is in prerelease, so it is published under the `next` tag. A plain `npm install tinfoil` still installs 1.x, whose API is documented in the [v1.4.0 README](https://github.com/tinfoilsh/tinfoil-js/blob/v1.4.0/README.md).
 
 What to install depends on the entry point that you import:
 
 | Entry point | Install |
 |---|---|
-| `tinfoil` (the attested HTTP clients and pinned WebSockets) and `tinfoil/unsafe` | `npm install tinfoil@next` |
-| `tinfoil/openai` (the OpenAI client) | `npm install tinfoil@next openai` |
-| `tinfoil/ai-sdk` (the Vercel AI SDK provider) | `npm install tinfoil@next ai @ai-sdk/openai-compatible` |
+| `tinfoil` (the attested HTTP clients and pinned WebSockets) and `tinfoil/unsafe` | `npm install tinfoil` |
+| `tinfoil/openai` (the OpenAI client) | `npm install tinfoil openai` |
+| `tinfoil/ai-sdk` (the Vercel AI SDK provider) | `npm install tinfoil ai @ai-sdk/openai-compatible` |
 
 `openai`, `ai` and `@ai-sdk/openai-compatible` are optional peer dependencies, so installing `tinfoil` doesn't install them. `tinfoil/openai` imports `openai`, and `tinfoil/ai-sdk` imports `@ai-sdk/openai-compatible`; `ai` is what your own code calls with the provider. Importing either entry without its package fails with a module-not-found error that names the package.
 
@@ -243,7 +241,7 @@ The gateway client verifies each model's replicas separately. Its `ensureVerifie
 
 ## Documentation
 
-- [JavaScript SDK documentation](https://docs.tinfoil.sh/sdk/javascript-sdk), which describes the 1.x API until 2.0 is released; for 2.0, use this README and the migration guide below.
+- [JavaScript SDK documentation](https://docs.tinfoil.sh/sdk/javascript-sdk)
 - Realtime transcription over WebSockets uses `createRealtimeWebSocket(client, { model })` from `tinfoil/openai`, which opens a session over a WebSocket pinned to the attested key.
 - [Examples](packages/tinfoil/examples/), including the Vercel AI SDK provider (`createTinfoil` from `tinfoil/ai-sdk`) on the server and in React.
 - [Migrating from 1.x to 2.0](https://github.com/tinfoilsh/tinfoil-js/blob/main/MIGRATION.md).
