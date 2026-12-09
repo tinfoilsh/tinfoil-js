@@ -197,7 +197,8 @@ describe("GatewayPolicy", () => {
 
   it("checks project pins before any network I/O, and requires exactly one of a project and a repository", async () => {
     let built = 0;
-    const counting = async () => {
+    const counting = async (p: Policy | undefined) => {
+      if (p !== undefined) throw new Error("a pin's policy was built");
       built++;
       return v;
     };
@@ -209,6 +210,7 @@ describe("GatewayPolicy", () => {
       [{ project: "tinfoil-inference/m", repo: "tinfoilsh/m" }, /exactly one of a project and a repository/],
       [{}, /exactly one of a project and a repository/],
       [{ policy: {} }, /exactly one of a project and a repository/],
+      [{ project: "evil/m", policy: {} }, /must belong to tinfoil-inference\//],
       [{ project: "tinfoilsh/m" }, /must belong to tinfoil-inference\//],
       [{ project: "evil/m" }, /must belong to tinfoil-inference\//],
       [{ project: "tinfoil-inferencex/m" }, /must belong to tinfoil-inference\//],
@@ -222,6 +224,8 @@ describe("GatewayPolicy", () => {
       expect(err, JSON.stringify(pin)).toBeInstanceOf(ConfigurationError);
       expect((err as Error).message, JSON.stringify(pin)).toMatch(message);
     }
+    // Each call built the gateway's verifier only: every invalid pin failed before its own was built.
+    expect(built).toBe(invalid.length);
   });
 
   it("checks the gateway's policy even when every pin sets its own", async () => {

@@ -332,8 +332,9 @@ describe("GatewayHTTPClient verifying a pinned model's replicas", () => {
     expect(cause.message).toMatch(/only a registry project is pinned/);
   });
 
-  it("appraises a replica of a model pinned to a project against that project's config", async () => {
-    // The document carries no config, so it fails, but past the namespace check, at the project's missing config.
+  it("appraises a replica of a model pinned to a project through its config registry collateral", async () => {
+    // The document carries no config, so it fails, but past the namespace check, at the missing config. That the
+    // verifier is given the complete pinned reference is checked in the transport's tests.
     const { err, sent } = await failure(FORMAT_V3, new Map([["test-model", { project: "tinfoil-inference/test@r1" }]]));
     expect(err).toBeInstanceOf(AttestationError);
     expect(sent).toBe(false);
