@@ -31,14 +31,17 @@ export function replicaKey(r: Replica): string {
 }
 
 /**
- * What a replica of `r` is verified against.
+ * What a replica of `r` is verified against: the config registry project
+ * that the catalog names for a model without a pin, or the GitHub repository
+ * that the caller pinned. A pinned repository names that repository only: a
+ * replica that attests through a registry project of the same name doesn't
+ * satisfy it, because the two namespaces have unrelated owners.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
 export function replicaPin(r: Omit<Replica, "host">): Pin {
   if (r.ref.startsWith(TRUSTED_PROJECT_NAMESPACE)) return { project: r.ref };
-  // Tinfoil owns model names in both namespaces.
-  return { repo: r.ref, project: r.ref };
+  return { repo: r.ref };
 }
 
 interface ResolvedPin {

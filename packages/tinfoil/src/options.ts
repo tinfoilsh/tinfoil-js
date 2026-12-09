@@ -460,7 +460,10 @@ export interface RouterOptions {
 }
 
 /**
- * Pins a model to `tinfoilsh/name[@tag][@sha256:digest]`.
+ * Pins a model to `tinfoilsh/name[@tag][@sha256:digest]`. The pin names a
+ * GitHub repository only: the model's replicas must attest through that
+ * repository's release, and a replica that attests through a config registry
+ * project of the same name doesn't satisfy it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
