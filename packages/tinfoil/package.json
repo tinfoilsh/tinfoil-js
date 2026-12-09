@@ -75,7 +75,7 @@
   "dependencies": {
     "@tinfoilsh/verifier": "2.0.0",
     "@types/ws": "^8.18.1",
-    "ehbp": "^0.7.2",
+    "ehbp": "^0.8.0",
     "ws": "^8.23.1"
   },
   "peerDependencies": {

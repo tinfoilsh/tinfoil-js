@@ -121,8 +121,8 @@ describe("sessionRecoveryToken", () => {
     await Promise.all([first.arrayBuffer(), second.arrayBuffer()]);
 
     const sealedSecond = relay.sealed[relay.sealed.length - 1]!;
-    const wrongly = await decryptResponseWithToken(sealedSecond, tokenOne);
-    await expect(wrongly.arrayBuffer()).rejects.toBeInstanceOf(AeadDecryptFailedError);
+    // The first chunk does not authenticate, so the response is never returned.
+    await expect(decryptResponseWithToken(sealedSecond, tokenOne)).rejects.toBeInstanceOf(AeadDecryptFailedError);
   });
 
   it("has no token for a response that was never sealed", async () => {

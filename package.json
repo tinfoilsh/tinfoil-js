@@ -34,7 +34,7 @@
     "@freedomofpress/crypto-browser": "^0.3.0",
     "@freedomofpress/sigstore-browser": "^0.3.0",
     "@freedomofpress/tuf-browser": "^0.3.0",
-    "ehbp": "^0.7.2"
+    "ehbp": "^0.8.0"
   },
   "syncpack": {
     "versionGroups": [

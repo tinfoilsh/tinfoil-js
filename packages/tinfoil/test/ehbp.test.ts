@@ -1,13 +1,14 @@
 /**
  * The EHBP transport against a local EHBP server: sealed bodies round-trip,
  * a bodyless request passes through unsealed, a streamed response is
- * opened chunk by chunk as it arrives, a peer that no longer holds the key
+ * opened chunk by chunk as it arrives, a response whose first chunk fails to
+ * authenticate fails the fetch, a peer that no longer holds the key
  * is reported as such and the request is replayed after re-verification,
  * tunnels and reserved headers are refused, a redirect is never
  * followed, a failing fetch is a network error, the proxy
  * header travels in plaintext, and the base URL rules.
  */
-import { Identity } from "ehbp";
+import { AeadDecryptFailedError, Identity } from "ehbp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
 import { Enclave } from "../src/internal/enclave.js";
@@ -148,6 +149,42 @@ describe("ehbpMode", () => {
     }
     expect(text).toBe("data: chunk 1\n\ndata: chunk 2\n\ndata: chunk 3\n\n");
     expect(sseEnded).toBe(true);
+  });
+
+  it("fails the fetch, as a network error, when the first chunk of a sealed response does not authenticate", async () => {
+    const tampering = await ehbpMode({
+      fetch: async (input, init) => {
+        const response = await fetch(input, init);
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        bytes[bytes.length - 1]! ^= 1;
+        return new Response(bytes, { status: response.status, headers: response.headers });
+      },
+    }).bind(verification(server.publicKeyHex));
+    const err = await tampering.fetch(`${server.origin}/echo`, { method: "POST", body: "x" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect((err as Error).message).toMatch(/^network error: failed to open the response: AEAD_DECRYPT_FAILED/);
+    expect((err as Error).cause).toBeInstanceOf(AeadDecryptFailedError);
+  });
+
+  it("leaves an abort while the fetch waits for the first chunk as the caller's own reason", async () => {
+    const reason = new Error("caller gave up");
+    const controller = new AbortController();
+    const stalled = await ehbpMode({
+      fetch: async (input, init) => {
+        const response = await fetch(input, init);
+        await response.body?.cancel();
+        const signal = init!.signal!;
+        // A body that delivers nothing until the caller's abort errors it, as the runtime's fetch does.
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            signal.addEventListener("abort", () => c.error(signal.reason), { once: true });
+          },
+        });
+        setTimeout(() => controller.abort(reason), 20);
+        return new Response(body, { status: response.status, headers: response.headers });
+      },
+    }).bind(verification(server.publicKeyHex));
+    await expect(stalled.fetch(`${server.origin}/echo`, { method: "POST", body: "x", signal: controller.signal })).rejects.toBe(reason);
   });
 
   it("seals a streaming request body frame by frame, and the response starts only after the body is sent in full", async () => {
