@@ -14,18 +14,22 @@ import { strictParse } from "../../src/internal/json/index.js";
 import { FORMAT_V2 } from "../../src/document/collateral/collateral.js";
 import {
   ATTESTATION_V3_FORMAT,
-  computeReportData,
+  computeReportDataUnder,
   CRYPTO_MATERIAL_V1_FORMAT,
   type CryptoMaterialItem,
   decodeCollateral,
   DEVICE_EVIDENCE_V1_FORMAT,
+  END_OF_YEAR_9999,
   InvalidInputError,
+  ISSUED_AT_SIZE,
   NONCE_SIZE,
   parseCryptoMaterial,
   parseDeviceEvidence,
   REPORT_DATA_V1_ALGORITHM,
+  REPORT_DATA_V2_ALGORITHM,
   SEV_SNP_REPORT_V1_FORMAT,
   TDX_QUOTE_V1_FORMAT,
+  timestampNonce,
 } from "../../src/document/document.js";
 
 /** A wire collateral entry. `data` is raw JSON text; undefined omits the member. */
@@ -49,7 +53,9 @@ export interface BuildDeviceEvidenceItem {
 
 /** What build needs: the nonce, and the sections and collateral to include. */
 export interface BuildInput {
-  nonce: Uint8Array;
+  nonce?: Uint8Array;
+  /** When set, takes the place of `nonce`: the document is timestamped. */
+  issuedAt?: Date;
   cryptoMaterial?: CryptoMaterialItem[];
   deviceEvidence?: BuildDeviceEvidenceItem[];
   collateral?: WireEntry[];
@@ -65,7 +71,8 @@ export type QuoteGenerator = (
 /** The serialized document shape, as a plain object tests can mutate. */
 export interface RawDocument {
   format: string;
-  challenge: { nonce: string; report_data: string; report_data_algorithm: string };
+  /** `nonce` and `issued_at` are omitted when empty. */
+  challenge: { nonce: string; issued_at: string; report_data: string; report_data_algorithm: string };
   cpu_evidence: {
     format: string;
     report_base64: string;
@@ -79,6 +86,7 @@ export interface RawDocument {
 }
 
 const q = (s: string): string => JSON.stringify(s);
+const omitEmpty = (name: string, value: string): string => (value === "" ? "" : `${q(name)}:${q(value)},`);
 
 export function b64(bytes: Uint8Array | string): string {
   return Buffer.from(typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes).toString("base64");
@@ -103,7 +111,7 @@ export function marshalDocument(raw: RawDocument): Uint8Array {
   const cpu = raw.cpu_evidence;
   let s =
     `{"format":${q(raw.format)}` +
-    `,"challenge":{"nonce":${q(c.nonce)},"report_data":${q(c.report_data)},"report_data_algorithm":${q(c.report_data_algorithm)}}` +
+    `,"challenge":{${omitEmpty("nonce", c.nonce)}${omitEmpty("issued_at", c.issued_at)}"report_data":${q(c.report_data)},"report_data_algorithm":${q(c.report_data_algorithm)}}` +
     `,"cpu_evidence":{"format":${q(cpu.format)},"report_base64":${q(cpu.report_base64)}` +
     `,"endorsed":{"crypto_material_hash":${q(cpu.endorsed.crypto_material_hash)},"device_evidence_hash":${q(cpu.endorsed.device_evidence_hash)}}}` +
     `,"crypto_material":${q(raw.crypto_material)},"device_evidence":${q(raw.device_evidence)}`;
@@ -139,6 +147,7 @@ interface Endorsed {
 
 /** Serializes each section once, holds it to parse's rules, and derives REPORT_DATA. */
 async function endorse(
+  algorithm: string,
   nonce: Uint8Array,
   cryptoMaterial: readonly CryptoMaterialItem[],
   deviceEvidence: readonly BuildDeviceEvidenceItem[],
@@ -154,7 +163,7 @@ async function endorse(
   };
   parseCryptoMaterial(e.cryptoMaterial);
   parseDeviceEvidence(e.deviceEvidence);
-  return { ...e, reportData: await computeReportData(nonce, e.cryptoHash, e.deviceHash) };
+  return { ...e, reportData: await computeReportDataUnder(algorithm, nonce, e.cryptoHash, e.deviceHash) };
 }
 
 function invalid(err: unknown): InvalidInputError {
@@ -168,12 +177,21 @@ export async function buildDocument(
 ): Promise<{ raw: RawDocument; bytes: Uint8Array }> {
   if (generateQuote === undefined) throw new InvalidInputError("a quote generator is required");
   // Copied so a caller reusing its buffer cannot change the nonce mid-build.
-  const nonce = input.nonce.slice();
+  let nonce: Uint8Array = (input.nonce ?? new Uint8Array()).slice();
+  let bound = { nonce: toHex(nonce), issued_at: "", report_data_algorithm: REPORT_DATA_V1_ALGORITHM };
+  if (input.issuedAt !== undefined) {
+    const seconds = Math.floor(input.issuedAt.getTime() / 1000);
+    if (nonce.length !== 0 || !(seconds >= 0 && seconds <= END_OF_YEAR_9999)) {
+      throw new InvalidInputError("a timestamped document takes no nonce and a time from 1970 to 9999");
+    }
+    nonce = timestampNonce(input.issuedAt);
+    bound = { nonce: "", issued_at: toHex(nonce.slice(NONCE_SIZE - ISSUED_AT_SIZE)), report_data_algorithm: REPORT_DATA_V2_ALGORITHM };
+  }
   const collateralFormat = input.collateralFormat ?? "";
   const entries = input.collateral ?? [];
   let sections: Endorsed;
   try {
-    sections = await endorse(nonce, input.cryptoMaterial ?? [], input.deviceEvidence ?? []);
+    sections = await endorse(bound.report_data_algorithm, nonce, input.cryptoMaterial ?? [], input.deviceEvidence ?? []);
   } catch (err) {
     throw invalid(err);
   }
@@ -191,11 +209,7 @@ export async function buildDocument(
 
   const raw: RawDocument = {
     format: ATTESTATION_V3_FORMAT,
-    challenge: {
-      nonce: toHex(nonce),
-      report_data: toHex(sections.reportData),
-      report_data_algorithm: REPORT_DATA_V1_ALGORITHM,
-    },
+    challenge: { ...bound, report_data: toHex(sections.reportData) },
     cpu_evidence: {
       format,
       report_base64: b64(report),

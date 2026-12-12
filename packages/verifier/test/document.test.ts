@@ -43,9 +43,12 @@ import {
   NONCE_SIZE,
   parse,
   parseCryptoMaterial,
+  parseTimestamped,
   REPORT_DATA_V1_ALGORITHM,
+  REPORT_DATA_V2_ALGORITHM,
   SEV_SNP_REPORT_V1_FORMAT,
   TDX_QUOTE_V1_FORMAT,
+  timestampNonce,
   type CryptoMaterialItem,
   type DecodedDocument,
 } from "../src/document/document.js";
@@ -107,7 +110,7 @@ function decodeWire(entries: WireEntry[]): CollateralSet {
 /** A Document constructed from decoded fields, bypassing parse. Unbound: no REPORT_DATA. */
 function docWith(fields: Partial<DecodedDocument>): Document {
   return new Document({
-    challenge: { nonce: "", reportData: "" },
+    challenge: { nonce: "", issuedAt: "", reportData: "", reportDataAlgorithm: "" },
     cpuEvidence: { format: "", report: new Uint8Array() },
     endorsedHashes: { cryptoMaterial: "", deviceEvidence: "" },
     cryptoMaterialRaw: new Uint8Array(),
@@ -284,7 +287,7 @@ describe("document parsing", () => {
   it("rejects an unknown report_data_algorithm", async () => {
     const nonce = testNonce();
     const { bytes } = await buildTestDocument(nonce);
-    const tampered = replaceOnce(bytes, REPORT_DATA_V1_ALGORITHM, "https://tinfoil.sh/report-data/v2");
+    const tampered = replaceOnce(bytes, REPORT_DATA_V1_ALGORITHM, "https://tinfoil.sh/report-data/v9");
     await expect(parse(tampered, nonce)).rejects.toThrow("report_data_algorithm");
   });
 
@@ -491,6 +494,129 @@ describe("document parsing", () => {
     const section = (field: string) => new Uint8Array(Buffer.from(loose[field]!, "base64"));
     expect(hex(sha(section("crypto_material")))).toBe(built.cpu_evidence.endorsed.crypto_material_hash);
     expect(hex(sha(section("device_evidence")))).toBe(built.cpu_evidence.endorsed.device_evidence_hash);
+  });
+});
+
+// ---------------------------------------------------------------- timestamped documents
+
+describe("timestamped documents", () => {
+  const issuedAt = new Date("2026-12-12T01:02:03.999Z");
+  const issuedAtHex = "000000006b1c9d0b";
+  const endOfYear9999 = new Date("9999-12-31T23:59:59Z");
+  const cryptoMaterial = [{ id: CRYPTO_MATERIAL_ID_TLS, format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: hex(repeat(0xaa, 32)) }];
+
+  /** Builds a document of either kind over the same sections, with the REPORT_DATA its quote signed. */
+  async function buildSigned(challenge: { nonce?: Uint8Array; issuedAt?: Date }) {
+    const signed: { reportData?: Uint8Array } = {};
+    const built = await buildDocument({ ...challenge, cryptoMaterial }, fakeQuote(SEV_SNP_REPORT_V1_FORMAT, repeat(0x01, 1184), signed));
+    return { ...built, signed: signed.reportData! };
+  }
+
+  function withChallenge(raw: RawDocument, edit: (c: RawDocument["challenge"]) => void): Uint8Array {
+    const challenge = { ...raw.challenge };
+    edit(challenge);
+    return marshalDocument({ ...raw, challenge });
+  }
+
+  it("a built document parses, binds REPORT_DATA and returns its time", async () => {
+    const { raw: built, bytes, signed } = await buildSigned({ issuedAt });
+    expect(dec(bytes)).not.toContain(`"nonce"`);
+    expect(built.challenge.issued_at).toBe(issuedAtHex);
+
+    const doc = await parseTimestamped(bytes);
+    // The time is bound to the second, and the accessor returns a copy.
+    doc.issuedAt()!.setTime(0);
+    expect(doc.issuedAt()).toEqual(new Date("2026-12-12T01:02:03Z"));
+    const want = new Uint8Array(64);
+    want.set(
+      createHash("sha256")
+        .update("https://tinfoil.sh/report-data/v2")
+        .update(Buffer.from("00".repeat(24) + issuedAtHex, "hex"))
+        .update(sha(sectionBytes(bytes, "crypto_material")))
+        .update(sha(sectionBytes(bytes, "device_evidence")))
+        .digest(),
+    );
+    expect(doc.expectedReportData()).toEqual(want);
+    expect(signed).toEqual(want);
+    expect((await dangerousTestOnlyDecode(bytes)).issuedAt()).toBeUndefined();
+  });
+
+  it("accepts the last second of the year 9999 and no later time", async () => {
+    const { raw: built, bytes } = await buildSigned({ issuedAt: endOfYear9999 });
+    expect(built.challenge.issued_at).toBe("0000003afff4417f");
+    expect((await parseTimestamped(bytes)).issuedAt()).toEqual(endOfYear9999);
+
+    for (const later of ["0000003afff44180", "001fffffffffffff", "0020000000000000", "ffffffffffffffff"]) {
+      const changed = withChallenge(built, (c) => (c.issued_at = later));
+      await expect(parseTimestamped(changed), later).rejects.toThrow("challenge.issued_at is out of range");
+    }
+  });
+
+  it("nonce and timestamped documents do not pass for each other", async () => {
+    const timestamped = await buildSigned({ issuedAt });
+    // A nonce document for the very bytes that stand for the time.
+    const nonce = timestampNonce(issuedAt);
+    const challenged = await buildSigned({ nonce });
+    expect(challenged.signed).not.toEqual(timestamped.signed);
+    expect((await parse(challenged.bytes, nonce)).issuedAt()).toBeUndefined();
+
+    await expect(parse(timestamped.bytes, nonce)).rejects.toThrow("a timestamped document answers no nonce");
+    await expect(parseTimestamped(challenged.bytes)).rejects.toThrow("document carries no challenge.issued_at");
+    const both = withChallenge(challenged.raw, (c) => (c.issued_at = issuedAtHex));
+    await expect(parse(both, nonce)).rejects.toThrow("challenge.issued_at needs");
+
+    // Relabeled as the other kind, each still carries its own REPORT_DATA.
+    const asTimestamped = withChallenge(challenged.raw, (c) => {
+      c.nonce = "";
+      c.issued_at = issuedAtHex;
+      c.report_data_algorithm = REPORT_DATA_V2_ALGORITHM;
+    });
+    await expect(parseTimestamped(asTimestamped)).rejects.toThrow("challenge report_data does not match the recomputed value");
+    const asChallenged = withChallenge(timestamped.raw, (c) => {
+      c.nonce = hex(nonce);
+      c.issued_at = "";
+      c.report_data_algorithm = REPORT_DATA_V1_ALGORITHM;
+    });
+    await expect(parse(asChallenged, nonce)).rejects.toThrow("challenge report_data does not match the recomputed value");
+  });
+
+  describe("parseTimestamped rejects a changed challenge", () => {
+    const later = "000000006b1c9d0c";
+    it.each<[string, (c: RawDocument["challenge"]) => void, string]>([
+      ["another time", (c) => (c.issued_at = later), "challenge report_data does not match the recomputed value"],
+      ["no time", (c) => (c.issued_at = ""), "challenge.issued_at must be 8 bytes, got 0"],
+      ["a short time", (c) => (c.issued_at = later.slice(2)), "challenge.issued_at must be 8 bytes, got 7"],
+      ["uppercase hex", (c) => (c.issued_at = later.toUpperCase()), "challenge.issued_at is not lowercase hex"],
+      ["a nonce as well", (c) => (c.nonce = hex(testNonce())), "takes no challenge.nonce"],
+      ["the nonce algorithm", (c) => (c.report_data_algorithm = REPORT_DATA_V1_ALGORITHM), "challenge.issued_at needs"],
+    ])("%s", async (_name, edit, want) => {
+      const { raw } = await buildSigned({ issuedAt });
+      await expect(parseTimestamped(withChallenge(raw, edit))).rejects.toThrow(want);
+    });
+  });
+
+  describe("the other kind's member counts as present when it is empty or null", () => {
+    const withMember = (bytes: Uint8Array, member: string) => replaceOnce(bytes, `"challenge":{`, `"challenge":{${member},`);
+
+    it.each([`"nonce":""`, `"nonce":null`])("a timestamped document with %s", async (member) => {
+      const { bytes } = await buildSigned({ issuedAt });
+      await expect(parseTimestamped(withMember(bytes, member))).rejects.toThrow("takes no challenge.nonce");
+    });
+
+    it.each([`"issued_at":""`, `"issued_at":null`])("a nonce document with %s", async (member) => {
+      const nonce = testNonce();
+      const { bytes } = await buildSigned({ nonce });
+      await expect(parse(withMember(bytes, member), nonce)).rejects.toThrow("challenge.issued_at needs");
+    });
+  });
+
+  it("build rejects a time with a nonce, before 1970, after 9999 or invalid", async () => {
+    const quote = fakeQuote(SEV_SNP_REPORT_V1_FORMAT, enc("report"));
+    const afterYear9999 = new Date(endOfYear9999.getTime() + 1000);
+    const times = [new Date(-1), afterYear9999, new Date(NaN)];
+    for (const input of [{ issuedAt, nonce: testNonce() }, ...times.map((issuedAt) => ({ issuedAt }))]) {
+      await expect(build(input, quote)).rejects.toBeInstanceOf(InvalidInputError);
+    }
   });
 });
 

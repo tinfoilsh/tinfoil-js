@@ -205,6 +205,42 @@ describe("the container stage", () => {
   });
 });
 
+describe("the timestamped envelope stage", () => {
+  const stage = Stage.CheckTimestampedEnvelope;
+  const input = async (challenge: { nonce?: Uint8Array; issuedAt?: Date }) => {
+    const { bytes } = await buildDocument(challenge, () => ({ format: SEV_SNP_REPORT_V1_FORMAT, report: new Uint8Array(1) }));
+    return { schema_version: "1", document_b64: b64(bytes) };
+  };
+
+  it("accepts a timestamped document and reports its time", async () => {
+    for (const timestamp of ["2026-12-12T01:02:03Z", "9999-12-31T23:59:59Z"]) {
+      expect(await run(stage, await input({ issuedAt: new Date(timestamp) }))).toEqual({
+        exitCode: ExitCode.Accepted,
+        output: { stage, accepted: true, outputs: { timestamp } },
+      });
+    }
+  });
+
+  it("rejects a nonce document, and the nonce stages reject a timestamped one", async () => {
+    const nonce = new Uint8Array(NONCE_SIZE);
+    expect(await run(stage, await input({ nonce }))).toEqual({
+      exitCode: ExitCode.Rejected,
+      output: { stage, accepted: false, rejection: { code: "ENVELOPE_REJECTED" } },
+    });
+    // Issued at the epoch, the bytes that stand for the time equal the nonce.
+    const timestamped = { ...(await input({ issuedAt: new Date(0) })), nonce_hex: Buffer.from(nonce).toString("hex"), repo: "org/repo" };
+    for (const nonceStage of [Stage.CheckEnvelope, Stage.Verify]) {
+      const { output, exitCode } = await run(nonceStage, timestamped);
+      expect(exitCode).toBe(ExitCode.Rejected);
+      expect(output.rejection?.code).toBe("ENVELOPE_REJECTED");
+    }
+  });
+
+  it("is listed among the supported stages", () => {
+    expect((capabilities().v3 as { stages_supported: string[] }).stages_supported).toContain(stage);
+  });
+});
+
 describe("live request decoding", () => {
   it("accepts a host in either case, with or without a port", () => {
     for (const host of ["enclave.example.com", "Enclave.Example.COM", "ENCLAVE.EXAMPLE.COM:8443", "example.com:443", "[2001:DB8::1]:8443"]) {

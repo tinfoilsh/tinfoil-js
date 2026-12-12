@@ -45,6 +45,7 @@ export type ExitCode = (typeof ExitCode)[keyof typeof ExitCode];
 export const Stage = {
   Verify: "verify-attestation-v3",
   CheckEnvelope: "v3-check-envelope",
+  CheckTimestampedEnvelope: "v3-check-timestamped-envelope",
   AuthenticateProvenance: "v3-authenticate-provenance",
   AssemblePolicy: "v3-assemble-policy",
   AuthenticateQuote: "v3-authenticate-quote",
@@ -185,6 +186,12 @@ async function runStage(stage: string, raw: unknown): Promise<Result> {
         return accept(stage);
       });
 
+    case Stage.CheckTimestampedEnvelope:
+      return layer(stage, "ENVELOPE_REJECTED", async () => {
+        const parsed = await document.parseTimestamped(doc);
+        return accept(stage, { timestamp: rfc3339Seconds(parsed.issuedAt()!) });
+      });
+
     case Stage.AuthenticateProvenance: {
       const parsed = await decodeOrUndefined(doc);
       if (parsed === undefined) return malformed(stage);
@@ -298,7 +305,7 @@ async function verifyTimestampStage(in_: Input, roots: DangerousTestOnlyRoots, a
   return layer(stage, "PROVENANCE_REJECTED", async () => {
     const at = await verifyTimestamp(root, response, input);
     checkTime(newTimePolicy(appraisal, 0, 0), at);
-    return accept(stage, { timestamp: at.toISOString().replace(/\.\d{3}Z$/, "Z") });
+    return accept(stage, { timestamp: rfc3339Seconds(at) });
   });
 }
 
@@ -407,6 +414,11 @@ export function expectedOf(e: Expected): Measurement {
 
 function hexOrEmpty(r: Register | undefined): string {
   return r === undefined ? "" : registerHex(r);
+}
+
+/** A time as the adapter reports it: RFC 3339 in UTC, to the second. */
+function rfc3339Seconds(at: Date): string {
+  return at.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 function accept(stage: string, outputs?: AcceptOutputs): Result {
