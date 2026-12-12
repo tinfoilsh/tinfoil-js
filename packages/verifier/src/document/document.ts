@@ -33,6 +33,8 @@ export type { CpuEndorsements } from "./collateral/collateral.js";
 // Format registry (v3).
 export const ATTESTATION_V3_FORMAT = "https://tinfoil.sh/predicate/attestation/v3";
 export const REPORT_DATA_V1_ALGORITHM = "https://tinfoil.sh/report-data/v1";
+/** The REPORT_DATA derivation of a timestamped document. */
+export const REPORT_DATA_V2_ALGORITHM = "https://tinfoil.sh/report-data/v2";
 export const CRYPTO_MATERIAL_V1_FORMAT = "https://tinfoil.sh/crypto-material/v1";
 export const DEVICE_EVIDENCE_V1_FORMAT = "https://tinfoil.sh/device-evidence/v1";
 export const SEV_SNP_REPORT_V1_FORMAT = "https://tinfoil.sh/format/sev-snp-report/v1";
@@ -59,6 +61,11 @@ export const CRYPTO_MATERIAL_ID_HPKE_PQ = "hpke-pq";
 
 /** Required challenge nonce size in bytes. */
 export const NONCE_SIZE = 32;
+
+/** Size in bytes of a timestamped document's challenge.issued_at. */
+export const ISSUED_AT_SIZE = 8;
+/** The latest time challenge.issued_at may hold: the largest integer every SDK represents. */
+const MAX_ISSUED_AT = BigInt(Number.MAX_SAFE_INTEGER);
 
 /**
  * A mistake in the caller's input to {@link parse} (a nonce of the wrong
@@ -216,6 +223,11 @@ export class Document {
   expectedReportData(): Uint8Array | undefined {
     return this.#d.reportData?.slice();
   }
+
+  /** The time, in Unix seconds, that a document from {@link parseTimestamped} carries; undefined for any other. */
+  issuedAt(): number | undefined {
+    return this.#d.issuedAt;
+  }
 }
 
 function sigstoreRef(ref: SigstoreRef | undefined, format: string): SigstoreRef {
@@ -233,7 +245,12 @@ function cloneOpt(v: JsonValue | undefined): JsonValue | undefined {
 
 /** @internal Everything {@link decode} recovers from the wire. */
 export interface DecodedDocument {
-  readonly challenge: { readonly nonce: string; readonly reportData: string };
+  readonly challenge: {
+    readonly nonce: string;
+    readonly issuedAt: string;
+    readonly reportData: string;
+    readonly reportDataAlgorithm: string;
+  };
   readonly cpuEvidence: CpuEvidence;
   /** Lowercase hex, as sent. */
   readonly endorsedHashes: { readonly cryptoMaterial: string; readonly deviceEvidence: string };
@@ -246,6 +263,8 @@ export interface DecodedDocument {
   readonly collateral: CollateralSet;
   /** Set by bind(): the recomputed REPORT_DATA. */
   readonly reportData?: Uint8Array;
+  /** Set by parseTimestamped(): Unix seconds. */
+  readonly issuedAt?: number;
 }
 
 /**
@@ -262,9 +281,23 @@ export async function parse(docBytes: Uint8Array, expectedNonce: Uint8Array): Pr
   if (expectedNonce.length !== NONCE_SIZE) {
     throw new InvalidInputError(`expected nonce must be ${NONCE_SIZE} bytes, got ${expectedNonce.length}`);
   }
+  const doc = decode(docBytes);
+  if (doc.challenge.issuedAt !== "") throw new Error("a timestamped document answers no nonce");
   // Snapshot the caller's buffer: bind awaits between the nonce comparison and
   // the REPORT_DATA derivation, and both must see the same bytes.
-  return new Document(await bind(decode(docBytes), expectedNonce.slice()));
+  return new Document(await bind(doc, expectedNonce.slice()));
+}
+
+/**
+ * {@link parse} for a timestamped document. It does not judge whether the
+ * time, which {@link Document.issuedAt} returns, is recent enough.
+ */
+export async function parseTimestamped(docBytes: Uint8Array): Promise<Document> {
+  const doc = decode(docBytes);
+  if (doc.challenge.issuedAt === "") throw new Error("document carries no challenge.issued_at");
+  // decode checked the hex and the range.
+  const issuedAt = parseInt(doc.challenge.issuedAt, 16);
+  return new Document({ ...(await bind(doc, timestampNonce(issuedAt))), issuedAt });
 }
 
 /**
@@ -276,14 +309,31 @@ export async function computeReportData(
   cryptoMaterialHash: Uint8Array,
   deviceEvidenceHash: Uint8Array,
 ): Promise<Uint8Array> {
+  return computeReportDataUnder(REPORT_DATA_V1_ALGORITHM, nonce, cryptoMaterialHash, deviceEvidenceHash);
+}
+
+/** @internal {@link computeReportData} under the algorithm of either kind of document. */
+export async function computeReportDataUnder(
+  algorithm: string,
+  nonce: Uint8Array,
+  cryptoMaterialHash: Uint8Array,
+  deviceEvidenceHash: Uint8Array,
+): Promise<Uint8Array> {
   if (nonce.length !== 32 || cryptoMaterialHash.length !== 32 || deviceEvidenceHash.length !== 32) {
     throw new Error(
       `report data inputs must be 32 bytes each (got ${nonce.length}, ${cryptoMaterialHash.length}, ${deviceEvidenceHash.length})`,
     );
   }
   const out = new Uint8Array(64);
-  out.set(await sha256(concat(utf8(REPORT_DATA_V1_ALGORITHM), nonce, cryptoMaterialHash, deviceEvidenceHash)));
+  out.set(await sha256(concat(utf8(algorithm), nonce, cryptoMaterialHash, deviceEvidenceHash)));
   return out;
+}
+
+/** `issuedAt`, in Unix seconds, as the 32 bytes that take the nonce's place: big-endian, zero-padded on the left. */
+export function timestampNonce(issuedAt: number): Uint8Array {
+  const nonce = new Uint8Array(NONCE_SIZE);
+  new DataView(nonce.buffer).setBigUint64(NONCE_SIZE - ISSUED_AT_SIZE, BigInt(issuedAt));
+  return nonce;
 }
 
 /** A cryptographically random NONCE_SIZE-byte challenge. */
@@ -311,7 +361,7 @@ export function decode(docBytes: Uint8Array): DecodedDocument {
   let endorsed: JsonObject;
   try {
     root = object(strictParse(docBytes), "attestation document", DOCUMENT_MEMBERS);
-    challenge = struct(root, "challenge", ["nonce", "report_data", "report_data_algorithm"]);
+    challenge = struct(root, "challenge", ["nonce", "issued_at", "report_data", "report_data_algorithm"]);
     cpu = struct(root, "cpu_evidence", ["format", "report_base64", "endorsed"]);
     endorsed = struct(cpu, "endorsed", ["crypto_material_hash", "device_evidence_hash"]);
   } catch (err) {
@@ -325,10 +375,25 @@ export function decode(docBytes: Uint8Array): DecodedDocument {
   if (scalars.format !== ATTESTATION_V3_FORMAT) throw new Error(`unsupported document format "${scalars.format}"`);
 
   // challenge.parse()
-  if (scalars.reportDataAlgorithm !== REPORT_DATA_V1_ALGORITHM) {
-    throw new Error(`unsupported challenge.report_data_algorithm "${scalars.reportDataAlgorithm}"`);
+  switch (scalars.reportDataAlgorithm) {
+    case REPORT_DATA_V1_ALGORITHM:
+      if (scalars.issuedAt !== "") {
+        throw new Error(`challenge.issued_at needs challenge.report_data_algorithm "${REPORT_DATA_V2_ALGORITHM}"`);
+      }
+      decodeLowerHex("challenge.nonce", scalars.nonce, NONCE_SIZE);
+      break;
+    case REPORT_DATA_V2_ALGORITHM:
+      if (scalars.nonce !== "") {
+        throw new Error(`challenge.report_data_algorithm "${REPORT_DATA_V2_ALGORITHM}" takes no challenge.nonce`);
+      }
+      decodeLowerHex("challenge.issued_at", scalars.issuedAt, ISSUED_AT_SIZE);
+      if (BigInt(`0x${scalars.issuedAt}`) > MAX_ISSUED_AT) {
+        throw new Error("challenge.issued_at is out of range");
+      }
+      break;
+    default:
+      throw new Error(`unsupported challenge.report_data_algorithm "${scalars.reportDataAlgorithm}"`);
   }
-  decodeLowerHex("challenge.nonce", scalars.nonce, NONCE_SIZE);
   decodeLowerHex("challenge.report_data", scalars.reportData, 64);
 
   // cpu_evidence.parse()
@@ -342,7 +407,12 @@ export function decode(docBytes: Uint8Array): DecodedDocument {
   const collateral = decodeCollateralSetFor(scalars.collateralFormat, entries);
 
   return {
-    challenge: { nonce: scalars.nonce, reportData: scalars.reportData },
+    challenge: {
+      nonce: scalars.nonce,
+      issuedAt: scalars.issuedAt,
+      reportData: scalars.reportData,
+      reportDataAlgorithm: scalars.reportDataAlgorithm,
+    },
     cpuEvidence: { format: scalars.cpuFormat, report },
     endorsedHashes: { cryptoMaterial: scalars.cmHash, deviceEvidence: scalars.deHash },
     cryptoMaterialRaw: cm.raw,
@@ -361,6 +431,7 @@ function readScalars(root: JsonObject, challenge: JsonObject, cpu: JsonObject, e
     deviceEvidence: str(root, "device_evidence"),
     collateralFormat: str(root, "collateral_format"),
     nonce: str(challenge, "nonce"),
+    issuedAt: str(challenge, "issued_at"),
     reportData: str(challenge, "report_data"),
     reportDataAlgorithm: str(challenge, "report_data_algorithm"),
     cpuFormat: str(cpu, "format"),
@@ -380,7 +451,7 @@ function parseStage<T>(what: string, f: () => T): T {
 
 /** @internal Checks nonce equality, section hashes and REPORT_DATA; returns the bound fields. */
 export async function bind(doc: DecodedDocument, expectedNonce: Uint8Array): Promise<DecodedDocument> {
-  if (doc.challenge.nonce !== toHex(expectedNonce)) {
+  if (doc.challenge.issuedAt === "" && doc.challenge.nonce !== toHex(expectedNonce)) {
     throw new Error("challenge nonce does not match the expected nonce");
   }
   const cryptoHash = await sha256(doc.cryptoMaterialRaw);
@@ -391,7 +462,7 @@ export async function bind(doc: DecodedDocument, expectedNonce: Uint8Array): Pro
   if (toHex(deviceHash) !== doc.endorsedHashes.deviceEvidence) {
     throw new Error("device_evidence hash does not match cpu_evidence.endorsed.device_evidence_hash");
   }
-  const reportData = await computeReportData(expectedNonce, cryptoHash, deviceHash);
+  const reportData = await computeReportDataUnder(doc.challenge.reportDataAlgorithm, expectedNonce, cryptoHash, deviceHash);
   if (toHex(reportData) !== doc.challenge.reportData) {
     throw new Error("challenge report_data does not match the recomputed value");
   }
