@@ -181,7 +181,7 @@ export async function buildDocument(
   let bound = { nonce: toHex(nonce), issued_at: "", report_data_algorithm: REPORT_DATA_V1_ALGORITHM };
   if (input.issuedAt !== undefined) {
     const seconds = Math.floor(input.issuedAt.getTime() / 1000);
-    if (nonce.length !== 0 || seconds < 0 || seconds > END_OF_YEAR_9999) {
+    if (nonce.length !== 0 || !(seconds >= 0 && seconds <= END_OF_YEAR_9999)) {
       throw new InvalidInputError("a timestamped document takes no nonce and a time from 1970 to 9999");
     }
     nonce = timestampNonce(input.issuedAt);

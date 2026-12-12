@@ -610,10 +610,11 @@ describe("timestamped documents", () => {
     });
   });
 
-  it("build rejects a time with a nonce, before 1970 or after 9999", async () => {
+  it("build rejects a time with a nonce, before 1970, after 9999 or invalid", async () => {
     const quote = fakeQuote(SEV_SNP_REPORT_V1_FORMAT, enc("report"));
     const afterYear9999 = new Date(endOfYear9999.getTime() + 1000);
-    for (const input of [{ issuedAt, nonce: testNonce() }, { issuedAt: new Date(-1) }, { issuedAt: afterYear9999 }]) {
+    const times = [new Date(-1), afterYear9999, new Date(NaN)];
+    for (const input of [{ issuedAt, nonce: testNonce() }, ...times.map((issuedAt) => ({ issuedAt }))]) {
       await expect(build(input, quote)).rejects.toBeInstanceOf(InvalidInputError);
     }
   });
