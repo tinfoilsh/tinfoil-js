@@ -377,13 +377,13 @@ export function decode(docBytes: Uint8Array): DecodedDocument {
   // challenge.parse()
   switch (scalars.reportDataAlgorithm) {
     case REPORT_DATA_V1_ALGORITHM:
-      if (scalars.issuedAt !== "") {
+      if (raw(challenge, "issued_at") !== undefined) {
         throw new Error(`challenge.issued_at needs challenge.report_data_algorithm "${REPORT_DATA_V2_ALGORITHM}"`);
       }
       decodeLowerHex("challenge.nonce", scalars.nonce, NONCE_SIZE);
       break;
     case REPORT_DATA_V2_ALGORITHM:
-      if (scalars.nonce !== "") {
+      if (raw(challenge, "nonce") !== undefined) {
         throw new Error(`challenge.report_data_algorithm "${REPORT_DATA_V2_ALGORITHM}" takes no challenge.nonce`);
       }
       decodeLowerHex("challenge.issued_at", scalars.issuedAt, ISSUED_AT_SIZE);

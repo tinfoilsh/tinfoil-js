@@ -595,6 +595,21 @@ describe("timestamped documents", () => {
     });
   });
 
+  describe("the other kind's member counts as present when it is empty or null", () => {
+    const withMember = (bytes: Uint8Array, member: string) => replaceOnce(bytes, `"challenge":{`, `"challenge":{${member},`);
+
+    it.each([`"nonce":""`, `"nonce":null`])("a timestamped document with %s", async (member) => {
+      const { bytes } = await buildSigned({ issuedAt });
+      await expect(parseTimestamped(withMember(bytes, member))).rejects.toThrow("takes no challenge.nonce");
+    });
+
+    it.each([`"issued_at":""`, `"issued_at":null`])("a nonce document with %s", async (member) => {
+      const nonce = testNonce();
+      const { bytes } = await buildSigned({ nonce });
+      await expect(parse(withMember(bytes, member), nonce)).rejects.toThrow("challenge.issued_at needs");
+    });
+  });
+
   it("build rejects a time with a nonce, before 1970 or after 9999", async () => {
     const quote = fakeQuote(SEV_SNP_REPORT_V1_FORMAT, enc("report"));
     const afterYear9999 = new Date(endOfYear9999.getTime() + 1000);
