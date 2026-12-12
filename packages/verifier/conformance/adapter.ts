@@ -45,6 +45,7 @@ export type ExitCode = (typeof ExitCode)[keyof typeof ExitCode];
 export const Stage = {
   Verify: "verify-attestation-v3",
   CheckEnvelope: "v3-check-envelope",
+  CheckTimestampedEnvelope: "v3-check-timestamped-envelope",
   AuthenticateProvenance: "v3-authenticate-provenance",
   AssemblePolicy: "v3-assemble-policy",
   AuthenticateQuote: "v3-authenticate-quote",
@@ -145,6 +146,9 @@ export async function run(stage: string, raw: unknown): Promise<Result> {
   }
 }
 
+/** The latest time that RFC 3339 writes, in Unix seconds; a later time has no timestamp to report. */
+const RFC3339_MAX_SECONDS = Date.UTC(9999, 11, 31, 23, 59, 59) / 1000;
+
 async function runStage(stage: string, raw: unknown): Promise<Result> {
   const in_ = decodeInput(raw);
   if (in_ === undefined) return malformed(stage);
@@ -183,6 +187,13 @@ async function runStage(stage: string, raw: unknown): Promise<Result> {
       return layer(stage, "ENVELOPE_REJECTED", async () => {
         await document.parse(doc, nonce);
         return accept(stage);
+      });
+
+    case Stage.CheckTimestampedEnvelope:
+      return layer(stage, "ENVELOPE_REJECTED", async () => {
+        const issuedAt = (await document.parseTimestamped(doc)).issuedAt()!;
+        if (issuedAt > RFC3339_MAX_SECONDS) return accept(stage);
+        return accept(stage, { timestamp: new Date(issuedAt * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
       });
 
     case Stage.AuthenticateProvenance: {
