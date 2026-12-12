@@ -19,6 +19,7 @@ import {
   type CryptoMaterialItem,
   decodeCollateral,
   DEVICE_EVIDENCE_V1_FORMAT,
+  END_OF_YEAR_9999,
   InvalidInputError,
   ISSUED_AT_SIZE,
   NONCE_SIZE,
@@ -53,8 +54,8 @@ export interface BuildDeviceEvidenceItem {
 /** What build needs: the nonce, and the sections and collateral to include. */
 export interface BuildInput {
   nonce?: Uint8Array;
-  /** Unix seconds. When set, takes the place of `nonce`: the document is timestamped. */
-  issuedAt?: number;
+  /** When set, takes the place of `nonce`: the document is timestamped. */
+  issuedAt?: Date;
   cryptoMaterial?: CryptoMaterialItem[];
   deviceEvidence?: BuildDeviceEvidenceItem[];
   collateral?: WireEntry[];
@@ -179,8 +180,9 @@ export async function buildDocument(
   let nonce: Uint8Array = (input.nonce ?? new Uint8Array()).slice();
   let bound = { nonce: toHex(nonce), issued_at: "", report_data_algorithm: REPORT_DATA_V1_ALGORITHM };
   if (input.issuedAt !== undefined) {
-    if (nonce.length !== 0 || !Number.isSafeInteger(input.issuedAt) || input.issuedAt < 0) {
-      throw new InvalidInputError("a timestamped document takes no nonce and a time from 1970 on");
+    const seconds = Math.floor(input.issuedAt.getTime() / 1000);
+    if (nonce.length !== 0 || seconds < 0 || seconds > END_OF_YEAR_9999) {
+      throw new InvalidInputError("a timestamped document takes no nonce and a time from 1970 to 9999");
     }
     nonce = timestampNonce(input.issuedAt);
     bound = { nonce: "", issued_at: toHex(nonce.slice(NONCE_SIZE - ISSUED_AT_SIZE)), report_data_algorithm: REPORT_DATA_V2_ALGORITHM };

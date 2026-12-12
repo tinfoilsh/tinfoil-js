@@ -64,8 +64,8 @@ export const NONCE_SIZE = 32;
 
 /** Size in bytes of a timestamped document's challenge.issued_at. */
 export const ISSUED_AT_SIZE = 8;
-/** The latest time challenge.issued_at may hold: the largest integer every SDK represents. */
-const MAX_ISSUED_AT = BigInt(Number.MAX_SAFE_INTEGER);
+/** 9999-12-31T23:59:59Z in Unix seconds: the latest time challenge.issued_at may hold, and the last that RFC 3339 writes. */
+export const END_OF_YEAR_9999 = Date.UTC(9999, 11, 31, 23, 59, 59) / 1000;
 
 /**
  * A mistake in the caller's input to {@link parse} (a nonce of the wrong
@@ -224,9 +224,9 @@ export class Document {
     return this.#d.reportData?.slice();
   }
 
-  /** The time, in Unix seconds, that a document from {@link parseTimestamped} carries; undefined for any other. */
-  issuedAt(): number | undefined {
-    return this.#d.issuedAt;
+  /** The time that a document from {@link parseTimestamped} carries; undefined for any other. */
+  issuedAt(): Date | undefined {
+    return this.#d.issuedAt && new Date(this.#d.issuedAt.getTime());
   }
 }
 
@@ -263,8 +263,8 @@ export interface DecodedDocument {
   readonly collateral: CollateralSet;
   /** Set by bind(): the recomputed REPORT_DATA. */
   readonly reportData?: Uint8Array;
-  /** Set by parseTimestamped(): Unix seconds. */
-  readonly issuedAt?: number;
+  /** Set by parseTimestamped(). */
+  readonly issuedAt?: Date;
 }
 
 /**
@@ -282,7 +282,7 @@ export async function parse(docBytes: Uint8Array, expectedNonce: Uint8Array): Pr
     throw new InvalidInputError(`expected nonce must be ${NONCE_SIZE} bytes, got ${expectedNonce.length}`);
   }
   const doc = decode(docBytes);
-  if (doc.challenge.issuedAt !== "") throw new Error("a timestamped document answers no nonce");
+  if (isTimestamped(doc)) throw new Error("a timestamped document answers no nonce");
   // Snapshot the caller's buffer: bind awaits between the nonce comparison and
   // the REPORT_DATA derivation, and both must see the same bytes.
   return new Document(await bind(doc, expectedNonce.slice()));
@@ -294,9 +294,9 @@ export async function parse(docBytes: Uint8Array, expectedNonce: Uint8Array): Pr
  */
 export async function parseTimestamped(docBytes: Uint8Array): Promise<Document> {
   const doc = decode(docBytes);
-  if (doc.challenge.issuedAt === "") throw new Error("document carries no challenge.issued_at");
+  if (!isTimestamped(doc)) throw new Error("document carries no challenge.issued_at");
   // decode checked the hex and the range.
-  const issuedAt = parseInt(doc.challenge.issuedAt, 16);
+  const issuedAt = new Date(parseInt(doc.challenge.issuedAt, 16) * 1000);
   return new Document({ ...(await bind(doc, timestampNonce(issuedAt))), issuedAt });
 }
 
@@ -329,10 +329,10 @@ export async function computeReportDataUnder(
   return out;
 }
 
-/** `issuedAt`, in Unix seconds, as the 32 bytes that take the nonce's place: big-endian, zero-padded on the left. */
-export function timestampNonce(issuedAt: number): Uint8Array {
+/** `issuedAt` as the 32 bytes that take the nonce's place: Unix seconds, big-endian, zero-padded on the left. */
+export function timestampNonce(issuedAt: Date): Uint8Array {
   const nonce = new Uint8Array(NONCE_SIZE);
-  new DataView(nonce.buffer).setBigUint64(NONCE_SIZE - ISSUED_AT_SIZE, BigInt(issuedAt));
+  new DataView(nonce.buffer).setBigUint64(NONCE_SIZE - ISSUED_AT_SIZE, BigInt(Math.floor(issuedAt.getTime() / 1000)));
   return nonce;
 }
 
@@ -387,7 +387,7 @@ export function decode(docBytes: Uint8Array): DecodedDocument {
         throw new Error(`challenge.report_data_algorithm "${REPORT_DATA_V2_ALGORITHM}" takes no challenge.nonce`);
       }
       decodeLowerHex("challenge.issued_at", scalars.issuedAt, ISSUED_AT_SIZE);
-      if (BigInt(`0x${scalars.issuedAt}`) > MAX_ISSUED_AT) {
+      if (BigInt(`0x${scalars.issuedAt}`) > END_OF_YEAR_9999) {
         throw new Error("challenge.issued_at is out of range");
       }
       break;
@@ -449,9 +449,13 @@ function parseStage<T>(what: string, f: () => T): T {
   }
 }
 
+function isTimestamped(doc: DecodedDocument): boolean {
+  return doc.challenge.reportDataAlgorithm === REPORT_DATA_V2_ALGORITHM;
+}
+
 /** @internal Checks nonce equality, section hashes and REPORT_DATA; returns the bound fields. */
 export async function bind(doc: DecodedDocument, expectedNonce: Uint8Array): Promise<DecodedDocument> {
-  if (doc.challenge.issuedAt === "" && doc.challenge.nonce !== toHex(expectedNonce)) {
+  if (!isTimestamped(doc) && doc.challenge.nonce !== toHex(expectedNonce)) {
     throw new Error("challenge nonce does not match the expected nonce");
   }
   const cryptoHash = await sha256(doc.cryptoMaterialRaw);

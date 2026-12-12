@@ -146,9 +146,6 @@ export async function run(stage: string, raw: unknown): Promise<Result> {
   }
 }
 
-/** The latest time that RFC 3339 writes, in Unix seconds; a later time has no timestamp to report. */
-const RFC3339_MAX_SECONDS = Date.UTC(9999, 11, 31, 23, 59, 59) / 1000;
-
 async function runStage(stage: string, raw: unknown): Promise<Result> {
   const in_ = decodeInput(raw);
   if (in_ === undefined) return malformed(stage);
@@ -191,9 +188,8 @@ async function runStage(stage: string, raw: unknown): Promise<Result> {
 
     case Stage.CheckTimestampedEnvelope:
       return layer(stage, "ENVELOPE_REJECTED", async () => {
-        const issuedAt = (await document.parseTimestamped(doc)).issuedAt()!;
-        if (issuedAt > RFC3339_MAX_SECONDS) return accept(stage);
-        return accept(stage, { timestamp: new Date(issuedAt * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
+        const parsed = await document.parseTimestamped(doc);
+        return accept(stage, { timestamp: parsed.issuedAt()!.toISOString().replace(/\.\d{3}Z$/, "Z") });
       });
 
     case Stage.AuthenticateProvenance: {

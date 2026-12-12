@@ -500,13 +500,13 @@ describe("document parsing", () => {
 // ---------------------------------------------------------------- timestamped documents
 
 describe("timestamped documents", () => {
-  /** 2026-12-12T01:02:03Z. */
-  const issuedAt = 1797037323;
+  const issuedAt = new Date("2026-12-12T01:02:03.999Z");
   const issuedAtHex = "000000006b1c9d0b";
+  const endOfYear9999 = new Date("9999-12-31T23:59:59Z");
   const cryptoMaterial = [{ id: CRYPTO_MATERIAL_ID_TLS, format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: hex(repeat(0xaa, 32)) }];
 
   /** Builds a document of either kind over the same sections, with the REPORT_DATA its quote signed. */
-  async function buildSigned(challenge: { nonce?: Uint8Array; issuedAt?: number }) {
+  async function buildSigned(challenge: { nonce?: Uint8Array; issuedAt?: Date }) {
     const signed: { reportData?: Uint8Array } = {};
     const built = await buildDocument({ ...challenge, cryptoMaterial }, fakeQuote(SEV_SNP_REPORT_V1_FORMAT, repeat(0x01, 1184), signed));
     return { ...built, signed: signed.reportData! };
@@ -524,7 +524,9 @@ describe("timestamped documents", () => {
     expect(built.challenge.issued_at).toBe(issuedAtHex);
 
     const doc = await parseTimestamped(bytes);
-    expect(doc.issuedAt()).toBe(issuedAt);
+    // The time is bound to the second, and the accessor returns a copy.
+    doc.issuedAt()!.setTime(0);
+    expect(doc.issuedAt()).toEqual(new Date("2026-12-12T01:02:03Z"));
     const want = new Uint8Array(64);
     want.set(
       createHash("sha256")
@@ -539,10 +541,15 @@ describe("timestamped documents", () => {
     expect((await dangerousTestOnlyDecode(bytes)).issuedAt()).toBeUndefined();
   });
 
-  it("accepts the latest time, 2^53 - 1", async () => {
-    const { raw: built, bytes } = await buildSigned({ issuedAt: Number.MAX_SAFE_INTEGER });
-    expect(built.challenge.issued_at).toBe("001fffffffffffff");
-    expect((await parseTimestamped(bytes)).issuedAt()).toBe(Number.MAX_SAFE_INTEGER);
+  it("accepts the last second of the year 9999 and no later time", async () => {
+    const { raw: built, bytes } = await buildSigned({ issuedAt: endOfYear9999 });
+    expect(built.challenge.issued_at).toBe("0000003afff4417f");
+    expect((await parseTimestamped(bytes)).issuedAt()).toEqual(endOfYear9999);
+
+    for (const later of ["0000003afff44180", "001fffffffffffff", "0020000000000000", "ffffffffffffffff"]) {
+      const changed = withChallenge(built, (c) => (c.issued_at = later));
+      await expect(parseTimestamped(changed), later).rejects.toThrow("challenge.issued_at is out of range");
+    }
   });
 
   it("nonce and timestamped documents do not pass for each other", async () => {
@@ -580,7 +587,6 @@ describe("timestamped documents", () => {
       ["no time", (c) => (c.issued_at = ""), "challenge.issued_at must be 8 bytes, got 0"],
       ["a short time", (c) => (c.issued_at = later.slice(2)), "challenge.issued_at must be 8 bytes, got 7"],
       ["uppercase hex", (c) => (c.issued_at = later.toUpperCase()), "challenge.issued_at is not lowercase hex"],
-      ["a time out of range", (c) => (c.issued_at = "0020000000000000"), "challenge.issued_at is out of range"],
       ["a nonce as well", (c) => (c.nonce = hex(testNonce())), "takes no challenge.nonce"],
       ["the nonce algorithm", (c) => (c.report_data_algorithm = REPORT_DATA_V1_ALGORITHM), "challenge.issued_at needs"],
     ])("%s", async (_name, edit, want) => {
@@ -589,9 +595,10 @@ describe("timestamped documents", () => {
     });
   });
 
-  it("build rejects a time with a nonce, before 1970 or out of range", async () => {
+  it("build rejects a time with a nonce, before 1970 or after 9999", async () => {
     const quote = fakeQuote(SEV_SNP_REPORT_V1_FORMAT, enc("report"));
-    for (const input of [{ issuedAt, nonce: testNonce() }, { issuedAt: -1 }, { issuedAt: Number.MAX_SAFE_INTEGER + 1 }]) {
+    const afterYear9999 = new Date(endOfYear9999.getTime() + 1000);
+    for (const input of [{ issuedAt, nonce: testNonce() }, { issuedAt: new Date(-1) }, { issuedAt: afterYear9999 }]) {
       await expect(build(input, quote)).rejects.toBeInstanceOf(InvalidInputError);
     }
   });

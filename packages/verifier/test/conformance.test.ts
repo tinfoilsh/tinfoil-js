@@ -207,19 +207,17 @@ describe("the container stage", () => {
 
 describe("the timestamped envelope stage", () => {
   const stage = Stage.CheckTimestampedEnvelope;
-  const input = async (challenge: { nonce?: Uint8Array; issuedAt?: number }) => {
+  const input = async (challenge: { nonce?: Uint8Array; issuedAt?: Date }) => {
     const { bytes } = await buildDocument(challenge, () => ({ format: SEV_SNP_REPORT_V1_FORMAT, report: new Uint8Array(1) }));
     return { schema_version: "1", document_b64: b64(bytes) };
   };
 
-  it("accepts a timestamped document and reports its time, up to the year 9999", async () => {
-    const accepted = (outputs?: object) => ({ exitCode: ExitCode.Accepted, output: { stage, accepted: true, ...(outputs && { outputs }) } });
-    expect(await run(stage, await input({ issuedAt: 1797037323 }))).toEqual(accepted({ timestamp: "2026-12-12T01:02:03Z" }));
-    const endOf9999 = Date.UTC(9999, 11, 31, 23, 59, 59) / 1000;
-    expect(await run(stage, await input({ issuedAt: endOf9999 }))).toEqual(accepted({ timestamp: "9999-12-31T23:59:59Z" }));
-    // A later time parses, but RFC 3339 cannot write it.
-    for (const issuedAt of [endOf9999 + 1, Number.MAX_SAFE_INTEGER]) {
-      expect(await run(stage, await input({ issuedAt }))).toEqual(accepted());
+  it("accepts a timestamped document and reports its time", async () => {
+    for (const timestamp of ["2026-12-12T01:02:03Z", "9999-12-31T23:59:59Z"]) {
+      expect(await run(stage, await input({ issuedAt: new Date(timestamp) }))).toEqual({
+        exitCode: ExitCode.Accepted,
+        output: { stage, accepted: true, outputs: { timestamp } },
+      });
     }
   });
 
@@ -230,7 +228,7 @@ describe("the timestamped envelope stage", () => {
       output: { stage, accepted: false, rejection: { code: "ENVELOPE_REJECTED" } },
     });
     // Issued at the epoch, the bytes that stand for the time equal the nonce.
-    const timestamped = { ...(await input({ issuedAt: 0 })), nonce_hex: Buffer.from(nonce).toString("hex"), repo: "org/repo" };
+    const timestamped = { ...(await input({ issuedAt: new Date(0) })), nonce_hex: Buffer.from(nonce).toString("hex"), repo: "org/repo" };
     for (const nonceStage of [Stage.CheckEnvelope, Stage.Verify]) {
       const { output, exitCode } = await run(nonceStage, timestamped);
       expect(exitCode).toBe(ExitCode.Rejected);
