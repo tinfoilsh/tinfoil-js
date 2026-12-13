@@ -247,23 +247,14 @@ export function removeMember(raw: string, members: readonly Member[], member: Me
   return raw.slice(0, member.start) + raw.slice(member.valueEnd);
 }
 
-/** The text of the first element of a JSON array's text; null for an empty array, undefined if the text is not an array. */
-export function firstArrayElement(raw: string): string | null | undefined {
-  let index = skipWhitespace(raw, 0);
-  if (raw[index] !== "[") return undefined;
-  index = skipWhitespace(raw, index + 1);
-  if (raw[index] === "]") return null;
-  const end = valueEndAt(raw, index);
-  return end === null ? undefined : raw.slice(index, end);
-}
-
 function skipWhitespace(raw: string, start: number): number {
   let index = start;
   while (index < raw.length && (raw[index] === " " || raw[index] === "\t" || raw[index] === "\n" || raw[index] === "\r")) index++;
   return index;
 }
 
-function stringEnd(raw: string, start: number): number | null {
+/** The end of the JSON string that starts at `start`, or null when there is none. */
+export function stringEnd(raw: string, start: number): number | null {
   if (raw[start] !== '"') return null;
   let escaped = false;
   for (let index = start + 1; index < raw.length; index++) {

@@ -159,7 +159,7 @@ describe("GatewayHTTPClient", () => {
   });
 
   it("verifies a replica through the gateway on first use and seals the request to it, with the cache scope applied", async () => {
-    const body = '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"seed":9223372036854775807}';
+    const body = '{"model":"test-model","prompt_cache_key":"conversation","messages":[{"role":"user","content":"hi"}],"seed":9223372036854775807}';
     const res = await client.fetch(`${API_URL}chat/completions`, { method: "POST", body, headers: { "content-type": "application/json", "x-raw": "1", authorization: "Bearer k" } });
     expect(res.status).toBe(200);
     const received = await res.text();

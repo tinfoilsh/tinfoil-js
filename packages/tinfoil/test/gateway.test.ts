@@ -6,11 +6,14 @@
  * over replicas behind a mocked gateway.
  */
 import { Identity } from "ehbp";
+import { createHmac, hkdfSync } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { beforeAll, describe, expect, it } from "vitest";
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
 import { CATALOG_REFRESH_INTERVAL_MS, CatalogCache, fetchCatalogWith, MAX_CATALOG_BYTES, parseCatalog } from "../src/internal/gateway/catalog.js";
 import { GatewayPolicy, replicaPin } from "../src/internal/gateway/policy.js";
+import { objectMembers } from "../src/internal/cachesecret.js";
+import { MIN_PREFIX_PROMPT_BYTES, prefixInput, PREFIX_WINDOW_BYTES } from "../src/internal/gateway/cache-prefix.js";
 import { bearerCredential, CACHE_PREFIX_HEADER, MAX_BODY_BYTES, MODEL_HEADER, multipartModel, prepare, scopeCache } from "../src/internal/gateway/prepare.js";
 import { GatewayTransport, MAX_SEAL_REDIRECTS, rank, SEAL_HEADER, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
 import { shapeOf } from "../src/internal/transport/transport.js";
@@ -343,10 +346,32 @@ describe("GatewayPolicy", () => {
 });
 
 // The cache salt and prefix of the specification's vector: secret test-secret,
-// Authorization: Bearer test-api-key, and SPEC_BODY.
-const SPEC_BODY = '{"model":"test-model","messages":[{"role":"user","content":"hello"}]}';
+// Authorization: Bearer test-api-key, and SPEC_BODY, whose prompt_cache_key
+// lets a prompt under the floor carry its prefix.
+const SPEC_BODY = '{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}';
 const SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8";
-const SPEC_PREFIX = "ede1ce81b1779c5d9431ab8d3a073b06a8507da5cc3178ff385c13cef8ff02f6";
+const SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0";
+const SPEC_SECRET = "test-secret";
+const SPEC_AUTHORIZATION = "Bearer test-api-key";
+const CHAT_PATH = "/v1/chat/completions";
+
+/** The cache salt and prefix of a request with `body` to `path`, under the vector's secret and credential. */
+async function cacheScopeOf(path: string, body: string): Promise<{ salt: string | undefined; prefix: string | null }> {
+  const headers = new Headers({ authorization: SPEC_AUTHORIZATION });
+  const text = await scopeCache(headers, path, body, SPEC_SECRET);
+  return { salt: (JSON.parse(text) as { cache_salt?: string }).cache_salt, prefix: headers.get(CACHE_PREFIX_HEADER) };
+}
+
+const prefixOf = async (path: string, body: string): Promise<string | null> => (await cacheScopeOf(path, body)).prefix;
+
+/** The bytes that the cache prefix of a chat request with `body` is the HMAC of, one character per byte. */
+function chatPrefixInput(body: string): string {
+  const input = prefixInput(CHAT_PATH, body, objectMembers(body)!);
+  return input === undefined ? "" : Buffer.from(input).toString("latin1");
+}
+
+/** `content` behind its length, as the specification frames it, one character per byte. */
+const lp = (content: string): string => String.fromCharCode(0, 0, content.length >> 8, content.length & 0xff) + content;
 
 describe("prepare", () => {
   const url = "https://gateway.example/v1/chat/completions";
@@ -363,14 +388,17 @@ describe("prepare", () => {
   it("takes the per-request secret over the client's and never forwards it", async () => {
     const scope = async (clientSecret: string, authorization: string, body: string) => {
       const headers = new Headers({ "content-type": "application/json", ...(authorization === "" ? {} : { authorization }) });
-      const text = await scopeCache(headers, body, clientSecret);
+      const text = await scopeCache(headers, CHAT_PATH, body, clientSecret);
       expect(text).not.toContain("user_cache_secret");
       return { salt: (JSON.parse(text) as { cache_salt?: string }).cache_salt, prefix: headers.get(CACHE_PREFIX_HEADER) };
     };
-    const got = await scope("client-secret", "Bearer test-api-key", '{"model":"test-model","user_cache_secret":"end-user"}');
-    const want = await scope("end-user", "Bearer test-api-key", '{"model":"test-model"}');
+    const got = await scope("client-secret", "Bearer test-api-key", '{"model":"test-model","prompt_cache_key":"k","user_cache_secret":"end-user"}');
+    const want = await scope("end-user", "Bearer test-api-key", '{"model":"test-model","prompt_cache_key":"k"}');
+    expect(got.prefix).toMatch(/^[0-9a-f]{64}$/);
     expect(got).toEqual(want);
-    expect((await scope("client-secret", "Bearer test-api-key", '{"model":"test-model"}')).salt).not.toBe(got.salt);
+    const client = await scope("client-secret", "Bearer test-api-key", '{"model":"test-model","prompt_cache_key":"k"}');
+    expect(client.salt).not.toBe(got.salt);
+    expect(client.prefix).not.toBe(got.prefix);
     for (const authorization of ["Bearer test-api-key", "bearer test-api-key", " BEARER  test-api-key "]) {
       expect(await scope("test-secret", authorization, SPEC_BODY), authorization).toEqual({ salt: SPEC_SALT, prefix: SPEC_PREFIX });
     }
@@ -379,26 +407,27 @@ describe("prepare", () => {
       expect(await scope("test-secret", authorization, SPEC_BODY), authorization).toEqual(noKey);
     }
     const other = await scope("test-secret", "Bearer other-api-key", SPEC_BODY);
-    expect(noKey.salt).not.toBe(SPEC_SALT);
-    expect(other.salt).not.toBe(SPEC_SALT);
-    expect(noKey).not.toEqual(other);
+    for (const scoped of [noKey, other]) {
+      expect(scoped.salt).not.toBe(SPEC_SALT);
+      expect(scoped.prefix).not.toBe(SPEC_PREFIX);
+    }
+    expect(noKey.salt).not.toBe(other.salt);
+    expect(noKey.prefix).not.toBe(other.prefix);
     expect(bearerCredential("Bearer  k ")).toBe("k");
   });
 
-  it("scopes with an empty-string secret member replaced and no prefix without a prompt", async () => {
-    const headers = new Headers({ "content-type": "application/json", [CACHE_PREFIX_HEADER]: "stale" });
-    const text = await scopeCache(headers, '{"user_cache_secret":"","model":"m"}', "s");
+  it("replaces an empty-string secret member, and a caller's prefix only when it has a secret", async () => {
+    const unkeyed = new Headers({ "content-type": "application/json", [CACHE_PREFIX_HEADER]: "stale" });
+    const text = await scopeCache(unkeyed, CHAT_PATH, '{"user_cache_secret":"","model":"m"}', "s");
     expect(text).toBe(`{"model":"m","cache_salt":${JSON.stringify((JSON.parse(text) as { cache_salt: string }).cache_salt)}}`);
-    expect(headers.get(CACHE_PREFIX_HEADER)).toBeNull();
-    expect(await scopeCache(new Headers(), '{"model":"m"}', "")).toBe('{"model":"m"}');
-    const instructions = new Headers();
-    await scopeCache(instructions, '{"instructions":"be brief","input":[{"a":1}]}', "s");
-    const input = new Headers();
-    await scopeCache(input, '{"instructions":"","input":[{"a":1}]}', "s");
-    const prompt = new Headers();
-    await scopeCache(prompt, '{"prompt":"text"}', "s");
-    expect(instructions.get(CACHE_PREFIX_HEADER)).not.toBe(input.get(CACHE_PREFIX_HEADER));
-    expect(prompt.get(CACHE_PREFIX_HEADER)).toMatch(/^[0-9a-f]{64}$/);
+    // A request that is not keyed loses the caller's prefix.
+    expect(unkeyed.get(CACHE_PREFIX_HEADER)).toBeNull();
+    const keyed = new Headers({ authorization: SPEC_AUTHORIZATION, [CACHE_PREFIX_HEADER]: "stale" });
+    await scopeCache(keyed, CHAT_PATH, SPEC_BODY, SPEC_SECRET);
+    expect(keyed.get(CACHE_PREFIX_HEADER)).toBe(SPEC_PREFIX);
+    const unscoped = new Headers({ [CACHE_PREFIX_HEADER]: "callers" });
+    expect(await scopeCache(unscoped, CHAT_PATH, SPEC_BODY, "")).toBe(SPEC_BODY);
+    expect(unscoped.get(CACHE_PREFIX_HEADER)).toBe("callers");
   });
 
   it("refuses a body that repeats its model, its secret, or its cache salt, on any path and whatever the model header", async () => {
@@ -422,9 +451,9 @@ describe("prepare", () => {
         }
       }
     }
-    await expect(scopeCache(new Headers(), '{"model":"m","user_cache_secret":"a","user_cache_secret":"b"}', "s")).rejects.toThrow('request body repeats the "user_cache_secret" member');
-    await expect(scopeCache(new Headers(), '{"model":"m","cache_salt":"a","cache_salt":"b"}', "s")).rejects.toThrow('request body repeats the "cache_salt" member');
-    const replaced = await scopeCache(new Headers(), '{"cache_salt":"stale","model":"m"}', "s");
+    await expect(scopeCache(new Headers(), CHAT_PATH, '{"model":"m","user_cache_secret":"a","user_cache_secret":"b"}', "s")).rejects.toThrow('request body repeats the "user_cache_secret" member');
+    await expect(scopeCache(new Headers(), CHAT_PATH, '{"model":"m","cache_salt":"a","cache_salt":"b"}', "s")).rejects.toThrow('request body repeats the "cache_salt" member');
+    const replaced = await scopeCache(new Headers(), CHAT_PATH, '{"cache_salt":"stale","model":"m"}', "s");
     expect(replaced).toMatch(/^\{"cache_salt":"[A-Za-z0-9_-]{43}","model":"m"\}$/);
     expect(replaced).not.toContain("stale");
   });
@@ -521,9 +550,10 @@ describe("prepare", () => {
     expect(plain.body).toBe("x=1");
     const get = await prepare(shapeOf("https://gateway.example/v1/models"), new Headers(), undefined, "s");
     expect(get.headers.get(MODEL_HEADER)).toBeNull();
-    const embeddings = await prepare(shapeOf("https://gateway.example/v1/embeddings", { method: "POST", body: "{}" }), new Headers({ "content-type": "application/json" }), '{"model":"e","input":"x"}', "s");
+    const embeddings = await prepare(shapeOf("https://gateway.example/v1/embeddings", { method: "POST", body: "{}" }), new Headers({ "content-type": "application/json" }), '{"model":"e","prompt_cache_key":"k","input":"x"}', "s");
     expect(embeddings.headers.get(MODEL_HEADER)).toBe("e");
-    expect(embeddings.body).toBe('{"model":"e","input":"x"}');
+    expect(embeddings.headers.get(CACHE_PREFIX_HEADER)).toBeNull();
+    expect(embeddings.body).toBe('{"model":"e","prompt_cache_key":"k","input":"x"}');
     const explicit = await prepare(shapeOf(url, { method: "POST", body: "{}" }), new Headers({ "content-type": "application/json", [MODEL_HEADER]: "set" }), '{"model":"body"}', "");
     expect(explicit.headers.get(MODEL_HEADER)).toBe("set");
     const stream = await prepare(shapeOf(url, { method: "POST", body: "{}" }), new Headers({ "content-type": "application/json; charset=utf-8" }), new Response('{"model":"s"}').body, "");
@@ -550,12 +580,147 @@ describe("prepare", () => {
   });
 });
 
+describe("cache prefix", () => {
+  const long = "x".repeat(MIN_PREFIX_PROMPT_BYTES);
+  const chat = (tools: string, system: string, user: string, rest = ""): string =>
+    `{"model":"test-model","tools":${tools},"messages":[{"role":"system","content":"${system}"},{"role":"user","content":"${user}"}${rest}]}`;
+  const TOOL = '[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]';
+
+  it("covers the prompt_cache_key, the tools, the system message and the first user message, as the router's key does", async () => {
+    const base = await prefixOf(CHAT_PATH, chat(TOOL, "be brief", `first question ${long}`));
+    expect(base).toMatch(/^[0-9a-f]{64}$/);
+    const same: [string, string][] = [
+      ["later turns of a conversation", chat(TOOL, "be brief", `first question ${long}`, ',{"role":"assistant","content":"an answer"},{"role":"user","content":"a second question"}')],
+      ["the members of an object in another order", chat('[{"function":{"parameters":{"type":"object"},"name":"lookup"},"type":"function"}]', "be brief", `first question ${long}`)],
+      ["the system message under the developer role", chat(TOOL, "be brief", `first question ${long}`).replace('"role":"system"', '"role":"developer"')],
+      ["a sampling parameter", chat(TOOL, "be brief", `first question ${long}`).replace('"model":"test-model"', '"model":"test-model","temperature":0.5')],
+      ["another model", chat(TOOL, "be brief", `first question ${long}`).replace('"model":"test-model"', '"model":"other-model"')],
+    ];
+    for (const [what, body] of same) expect(await prefixOf(CHAT_PATH, body), what).toBe(base);
+
+    const keyed = (key: string): string => `{"prompt_cache_key":"${key}",${chat(TOOL, "be brief", `first question ${long}`).slice(1)}`;
+    const different: [string, string][] = [
+      ["another first user message", chat(TOOL, "be brief", `another question ${long}`)],
+      ["another system message", chat(TOOL, "be thorough", `first question ${long}`)],
+      ["other tools", chat('[{"type":"function","function":{"name":"search"}}]', "be brief", `first question ${long}`)],
+      ["a prompt_cache_key", keyed("tenant-a")],
+    ];
+    for (const [what, body] of different) {
+      const prefix = await prefixOf(CHAT_PATH, body);
+      expect(prefix, what).toMatch(/^[0-9a-f]{64}$/);
+      expect(prefix, what).not.toBe(base);
+    }
+    expect(await prefixOf(CHAT_PATH, keyed("tenant-a"))).not.toBe(await prefixOf(CHAT_PATH, keyed("tenant-b")));
+  });
+
+  it("shares one window between the three fields, and ignores what lies past it", async () => {
+    // A system message that fills the window leaves the first user message out, so the conversations of one application share a prefix.
+    const fills = "s".repeat(PREFIX_WINDOW_BYTES);
+    expect(await prefixOf(CHAT_PATH, chat("null", fills, `one question ${long}`))).toBe(await prefixOf(CHAT_PATH, chat("null", fills, `another question ${long}`)));
+    const half = fills.slice(0, PREFIX_WINDOW_BYTES / 2);
+    expect(await prefixOf(CHAT_PATH, chat("null", half, `one question ${long}`))).not.toBe(await prefixOf(CHAT_PATH, chat("null", half, `another question ${long}`)));
+    expect(await prefixOf(CHAT_PATH, chat("null", "be brief", `same start ${long} one end`))).toBe(await prefixOf(CHAT_PATH, chat("null", "be brief", `same start ${long} another end`)));
+  });
+
+  it("covers each endpoint's own fields", async () => {
+    const endpoints: [string, string, string, string][] = [
+      ["responses: instructions and the first user input", "/v1/responses", `{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"first ${long}"}]}`, `{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"other ${long}"}]}`],
+      ["responses: other instructions", "/v1/responses", `{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"first ${long}"}]}`, `{"model":"test-model","instructions":"be thorough","input":[{"role":"user","content":"first ${long}"}]}`],
+      ["responses: a text input", "/v1/responses", `{"model":"test-model","input":"first ${long}"}`, `{"model":"test-model","input":"other ${long}"}`],
+      ["completions: the prompt", "/v1/completions", `{"model":"test-model","prompt":"first ${long}"}`, `{"model":"test-model","prompt":"other ${long}"}`],
+    ];
+    for (const [what, path, body, other] of endpoints) {
+      const prefix = await prefixOf(path, body);
+      expect(prefix, what).toMatch(/^[0-9a-f]{64}$/);
+      expect(await prefixOf(path, other), what).not.toBe(prefix);
+      expect(await prefixOf(path, `{"max_tokens":5,${body.slice(1)}`), what).toBe(prefix);
+    }
+    const responses = `{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"first ${long}"}`;
+    expect(await prefixOf("/v1/responses", `${responses},{"role":"assistant","content":"answer"}]}`)).toBe(await prefixOf("/v1/responses", `${responses}]}`));
+  });
+
+  it("is the HMAC of the specification's input: the key and the three flattened fields, each behind its length", async () => {
+    expect(await cacheScopeOf(CHAT_PATH, SPEC_BODY)).toEqual({ salt: SPEC_SALT, prefix: SPEC_PREFIX });
+    const input = chatPrefixInput(SPEC_BODY);
+    expect(input).toBe(lp("spec") + lp("") + lp("") + lp(lp("hello")));
+    expect(input).toHaveLength(29);
+    // Recomputed with Node's own primitives from the input that the specification spells out.
+    const key = hkdfSync("sha256", SPEC_SECRET, "test-api-key", "tinfoil/client-cache-route/v3", 32);
+    expect(createHmac("sha256", Buffer.from(key)).update(input, "latin1").digest("hex")).toBe(SPEC_PREFIX);
+    // Object members go by name, and each name and scalar behind its length.
+    const flatTool = lp("n") + lp("1.5") + lp("name") + lp("f") + lp("strict") + lp("true");
+    expect(flatTool).toHaveLength(43);
+    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":[{"strict":true,"name":"f","n":1.5}],"messages":[{"role":"system","content":"sys"}]}')).toBe(lp("k") + lp(flatTool) + lp(lp("sys")) + lp(""));
+    // A number is its token in the body, however a runtime would print it.
+    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":[{"n":1.50e0,"big":12345678901234567890,"neg":-0.0}]}')).toBe(
+      lp("k") + lp(lp("big") + lp("12345678901234567890") + lp("n") + lp("1.50e0") + lp("neg") + lp("-0.0")) + lp("") + lp(""),
+    );
+    // A null and a missing value flatten into nothing; a false and an empty string into a frame each.
+    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":[null,false,"",{"a":null}]}')).toBe(lp("k") + lp(lp("false") + lp("") + lp("a")) + lp("") + lp(""));
+    // The last of a repeated member counts, and the first message of each role, whatever follows.
+    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":[{"a":1,"a":2}],"tools":[{"a":3,"a":4}],"messages":["text",{"role":"user","content":"one"},{"role":"system"},{"role":"system","content":"late"},{"role":"user","content":"two"}]}')).toBe(
+      lp("k") + lp(lp("a") + lp("4")) + lp("") + lp(lp("one")),
+    );
+  });
+
+  it("orders member names by their bytes and cuts a frame at a byte", () => {
+    const utf8Bytes = (text: string): string => Buffer.from(text).toString("latin1");
+    // U+FF5E sorts before U+1F600 by bytes, and after it by UTF-16 units.
+    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":{"\\ud83d\\ude00":1,"\\uff5e":2}}')).toBe(lp("k") + lp(lp(utf8Bytes("\uff5e")) + lp("2") + lp(utf8Bytes("\u{1f600}")) + lp("1")) + lp("") + lp(""));
+    // The window ends inside a character: its first bytes are kept, and the frame's length is that of the bytes kept.
+    const room = PREFIX_WINDOW_BYTES - 4;
+    for (const tail of ["\u20ac\u20ac", "\u{1f600}\u{1f600}"]) {
+      for (let before = room - 6; before < room; before++) {
+        const system = "a".repeat(before) + tail;
+        const kept = utf8Bytes(system).slice(0, room);
+        const body = `{"prompt_cache_key":"k","messages":[{"role":"system","content":"${system}"},{"role":"user","content":"later"}]}`;
+        expect(chatPrefixInput(body) === lp("k") + lp("") + lp(lp(kept)) + lp(""), `${JSON.stringify(tail)} after ${before} bytes`).toBe(true);
+      }
+    }
+  });
+
+  it("flattens a value nested to any depth", () => {
+    const depth = 100_000;
+    const body = `{"prompt_cache_key":"k","tools":${"[".repeat(depth)}"x"${"]".repeat(depth)}}`;
+    expect(chatPrefixInput(body)).toBe(lp("k") + lp(lp("x")) + lp("") + lp(""));
+  });
+
+  // The floor applies to the router's measure of an endpoint's prompt: the string bytes of tools and of every message's content.
+  it("needs a prompt at the floor, or a prompt_cache_key", async () => {
+    const cases: [string, string, (filler: string) => string, number][] = [
+      ["chat", CHAT_PATH, (filler) => `{"model":"test-model","messages":[{"role":"system","content":"sys"},{"role":"user","content":"${filler}"}]}`, "sys".length],
+      ["chat with tools and content parts", CHAT_PATH, (filler) => `{"model":"test-model","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":[{"type":"text","text":"${filler}"}]}]}`, "function".length + "f".length + "text".length],
+      ["chat whose text takes two bytes for each character", CHAT_PATH, (filler) => `{"model":"test-model","messages":[{"role":"user","content":"${"é".repeat(8)}${filler}"}]}`, 16],
+      ["completions", "/v1/completions", (filler) => `{"model":"test-model","prompt":["${filler}","end"]}`, "end".length],
+      ["responses", "/v1/responses", (filler) => `{"model":"test-model","instructions":"ins","input":[{"role":"user","content":"${filler}"}]}`, "ins".length],
+      ["responses with a text input, under a mounted gateway", "/mount/v1/responses", (filler) => `{"model":"test-model","input":"${filler}"}`, 0],
+    ];
+    for (const [what, path, bodyOf, counted] of cases) {
+      const scope = async (body: string): Promise<string | null> => {
+        const { salt, prefix } = await cacheScopeOf(path, body);
+        // The floor leaves the cache salt.
+        expect(salt, what).toBe(SPEC_SALT);
+        return prefix;
+      };
+      const under = bodyOf("x".repeat(MIN_PREFIX_PROMPT_BYTES - counted - 1));
+      expect(await scope(under), `${what}: under the floor`).toBeNull();
+      expect(await scope(bodyOf("x".repeat(MIN_PREFIX_PROMPT_BYTES - counted))), `${what}: at the floor`).toMatch(/^[0-9a-f]{64}$/);
+      expect(await scope(`{"prompt_cache_key":"key",${under.slice(1)}`), `${what}: with a key`).toMatch(/^[0-9a-f]{64}$/);
+      expect(await scope(`{"prompt_cache_key":"",${under.slice(1)}`), `${what}: with an empty key`).toBeNull();
+    }
+    // Members of another endpoint's request are not part of the prompt.
+    expect(await prefixOf(CHAT_PATH, `{"model":"test-model","prompt":"${long}","input":"${long}","messages":[{"role":"user","content":"hello"}]}`)).toBeNull();
+    // A prompt at the floor that names none of the covered fields has nothing to key on.
+    expect(await prefixOf(CHAT_PATH, `{"model":"test-model","messages":[{"role":"assistant","content":"${long}"}]}`)).toBeNull();
+  });
+});
+
 describe("rank", () => {
   it("orders by rendezvous score for a prefix, moves the remembered host first, and shuffles without a prefix", async () => {
     const hosts = ["a.example", "b.example", "c.example"];
     const order = await rank(hosts, SPEC_PREFIX, undefined);
     // The order the other SDKs compute for this prefix, so a conversation lands on the same replica from any of them.
-    expect(order).toEqual(["c.example", "b.example", "a.example"]);
+    expect(order).toEqual(["b.example", "a.example", "c.example"]);
     expect(await rank(hosts, SPEC_PREFIX, order[2])).toEqual([order[2], order[0], order[1]]);
     expect(await rank(hosts, SPEC_PREFIX, "unknown.example")).toEqual(order);
     expect([...(await rank(hosts, "", undefined))].sort()).toEqual(hosts);
@@ -713,6 +878,30 @@ describe("GatewayTransport", () => {
     const unreplayable = transport({ policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())), gatewayFetch: bouncing.fetch });
     const res = await unreplayable.fetch("https://gateway.example/v1/audio/transcriptions", { method: "POST", body: new Response("upload").body, duplex: "half", headers: { "content-type": "multipart/form-data; boundary=b", [MODEL_HEADER]: MODEL } } as RequestInit);
     expect(res.status).toBe(412);
+  });
+
+  it("sends a prompt under the floor to any replica, and a prompt at the floor to its prefix's replica", async () => {
+    const REQUESTS = 32;
+    /** The replica that a new client seals a chat request with `prompt` to, and the request's cache prefix. */
+    const sealedTo = async (prompt: string): Promise<{ host: string; prefix: string }> => {
+      const g = gateway();
+      const t = transport({ policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())), gatewayFetch: g.fetch });
+      const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: `{"model":"${MODEL}","messages":[{"role":"user","content":"${prompt}"}]}`, headers: { "content-type": "application/json" } });
+      expect(res.status).toBe(200);
+      return { host: g.seen[0]!.seal, prefix: g.seen[0]!.prefix };
+    };
+    const picked = new Set<string>();
+    for (let i = 0; i < REQUESTS; i++) {
+      const { host, prefix } = await sealedTo("hello");
+      expect(prefix).toBe("");
+      picked.add(host);
+    }
+    expect(picked.size).toBeGreaterThan(1);
+    for (let i = 0; i < REQUESTS; i++) {
+      const { host, prefix } = await sealedTo("x".repeat(MIN_PREFIX_PROMPT_BYTES));
+      expect(prefix).toMatch(/^[0-9a-f]{64}$/);
+      expect(host).toBe((await rank(HOSTS, prefix, undefined))[0]);
+    }
   });
 
   it("verifies a model's replicas in a fixed order on demand and lists the models the policy serves", async () => {

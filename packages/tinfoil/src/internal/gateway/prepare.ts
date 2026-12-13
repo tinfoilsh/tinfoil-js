@@ -5,15 +5,17 @@
  * for the endpoints that prefix-cache, the cache scope. The scope is derived
  * client side, since no router sits between a gateway client and the
  * engine: the secret never leaves the client. The engine gets a salt
- * derived from it, and the gateway gets a cache-prefix key over the first
- * turn, which keeps a conversation on the same replica.
+ * derived from it, and the gateway gets a cache prefix keyed on it over
+ * what the model router keys a request on, which keeps a conversation on
+ * the same replica.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
 import { ConfigurationError } from "../../errors.js";
 import { readAll } from "../body.js";
-import { appendMember, firstArrayElement, objectMembers, pathEligible, removeMember, replaceMember, USER_CACHE_SECRET_FIELD, type Member } from "../cachesecret.js";
+import { appendMember, objectMembers, pathEligible, removeMember, replaceMember, USER_CACHE_SECRET_FIELD, type Member } from "../cachesecret.js";
 import type { RequestShape } from "../transport/transport.js";
+import { prefixInput } from "./cache-prefix.js";
 
 export const MODEL_HEADER = "X-Tinfoil-Model";
 export const CACHE_PREFIX_HEADER = "X-Tinfoil-Cache-Prefix";
@@ -21,7 +23,7 @@ export const CACHE_SALT_FIELD = "cache_salt";
 /** The most of a JSON body or a multipart upload that is read to route it. */
 export const MAX_BODY_BYTES = 64 << 20;
 const CACHE_SALT_DOMAIN_TAG = "tinfoil/client-cache-salt/v2";
-const CACHE_ROUTE_DOMAIN_TAG = "tinfoil/client-cache-route/v2";
+const CACHE_ROUTE_DOMAIN_TAG = "tinfoil/client-cache-route/v3";
 
 /** A request's body as the gateway transport sends it: the caller's, or the bytes it read and may send again. */
 export type PreparedBody = BodyInit | null | undefined;
@@ -77,28 +79,29 @@ export async function prepare(shape: RequestShape, headers: Headers, body: Prepa
     const value = model === undefined ? undefined : (JSON.parse(text.slice(model.valueStart, model.valueEnd)) as unknown);
     if (typeof value === "string" && value !== "") headers.set(MODEL_HEADER, value);
   }
-  if (scoped) text = await scope(headers, text, members, secret);
+  if (scoped) text = await scope(headers, shape.url.pathname, text, members, secret);
   return { headers, body: text, replayable: true };
 }
 
 /**
  * Applies the cache scope to a JSON-object body: the per-request secret, or
  * else the client's, becomes a `cache_salt` member, replacing the secret
- * member and any `cache_salt` the caller wrote, and the prompt's first turn
- * becomes the cache-prefix header. With no secret, the body passes
- * unchanged. A body carrying either member more than once is refused, so
- * no copy of the secret can slip past the replacement.
+ * member and any `cache_salt` the caller wrote, and a request to `path`
+ * that the model router would key gets the cache-prefix header, which any
+ * other loses. With no secret, the body passes unchanged. A body carrying
+ * either member more than once is refused, so no copy of the secret can
+ * slip past the replacement.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
-export async function scopeCache(headers: Headers, text: string, clientSecret: string): Promise<string> {
+export async function scopeCache(headers: Headers, path: string, text: string, clientSecret: string): Promise<string> {
   const members = objectMembers(text);
   if (members === null) return text;
-  return scope(headers, text, members, clientSecret);
+  return scope(headers, path, text, members, clientSecret);
 }
 
 /** {@link scopeCache} over `members`, the body's members already parsed, so a body is scanned once. */
-async function scope(headers: Headers, text: string, members: readonly Member[], clientSecret: string): Promise<string> {
+async function scope(headers: Headers, path: string, text: string, members: readonly Member[], clientSecret: string): Promise<string> {
   refuseRepeatedMembers(members, [USER_CACHE_SECRET_FIELD, CACHE_SALT_FIELD]);
   const secretMember = members.find((m) => m.key === USER_CACHE_SECRET_FIELD);
   let secret = "";
@@ -111,10 +114,10 @@ async function scope(headers: Headers, text: string, members: readonly Member[],
   const apiKey = bearerCredential(headers.get("authorization") ?? "");
   const salt = await hkdf(secret, apiKey, CACHE_SALT_DOMAIN_TAG);
   headers.delete(CACHE_PREFIX_HEADER);
-  const head = promptHead(text, members);
-  if (head !== undefined) {
+  const input = prefixInput(path, text, members);
+  if (input !== undefined) {
     const key = await hkdf(secret, apiKey, CACHE_ROUTE_DOMAIN_TAG);
-    headers.set(CACHE_PREFIX_HEADER, await hmacHex(key, new TextEncoder().encode(head) as Uint8Array<ArrayBuffer>));
+    headers.set(CACHE_PREFIX_HEADER, await hmacHex(key, input));
   }
   let out = text;
   let remaining = members;
@@ -133,27 +136,6 @@ function refuseRepeatedMembers(members: readonly Member[], keys: readonly string
   if (repeated.length === 0) return;
   const names = repeated.map((key) => `"${key}"`).join(", ");
   throw new ConfigurationError(`request body repeats the ${names} member${repeated.length > 1 ? "s" : ""}`);
-}
-
-/** The first element of a conversation, which later turns share: the instructions, or the first message, input or prompt item. */
-function promptHead(text: string, members: readonly { key: string; valueStart: number; valueEnd: number }[]): string | undefined {
-  const valueOf = (key: string): string | undefined => {
-    const m = members.find((member) => member.key === key);
-    return m === undefined ? undefined : text.slice(m.valueStart, m.valueEnd);
-  };
-  const instructions = valueOf("instructions");
-  if (instructions !== undefined) {
-    const value = JSON.parse(instructions) as unknown;
-    if (typeof value === "string" && value !== "") return instructions;
-  }
-  for (const name of ["messages", "input", "prompt"]) {
-    const raw = valueOf(name);
-    if (raw === undefined || raw === "null") continue;
-    const first = firstArrayElement(raw);
-    if (first === undefined) return raw;
-    if (first !== null) return first;
-  }
-  return undefined;
 }
 
 /**
