@@ -1,23 +1,26 @@
 /**
- * The gateway internals: catalog parsing and the refresh cache, the policy's
- * pin checks and resolution, request preparation (the model header, the
- * cache scope against the specification's vector, uploads), replica ranking,
- * and the transport's fall-over, rerouting and verification bookkeeping
- * over replicas behind a mocked gateway.
+ * The gateway internals: catalog parsing, the policy's pin checks and
+ * resolution, request preparation (the model header, the cache scope
+ * against the specification's vector, uploads), replica ranking, the
+ * request for a replica and what a transport keeps of the answers, and the
+ * transport's fall-over, rerouting and verification bookkeeping over
+ * replicas behind a mocked gateway, which picks them or serves a catalog's.
  */
 import { Identity } from "ehbp";
 import { createHmac, hkdfSync } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { beforeAll, describe, expect, it } from "vitest";
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
-import { CATALOG_REFRESH_INTERVAL_MS, CatalogCache, fetchCatalogWith, MAX_CATALOG_BYTES, parseCatalog } from "../src/internal/gateway/catalog.js";
+import { fetchCatalogWith, MAX_CATALOG_BYTES, parseCatalog } from "../src/internal/gateway/catalog.js";
 import { GatewayPolicy, replicaPin } from "../src/internal/gateway/policy.js";
 import { objectMembers } from "../src/internal/cachesecret.js";
 import { MIN_PREFIX_PROMPT_BYTES, prefixInput, PREFIX_WINDOW_BYTES } from "../src/internal/gateway/cache-prefix.js";
 import { bearerCredential, CACHE_PREFIX_HEADER, MAX_BODY_BYTES, MODEL_HEADER, multipartModel, prepare, scopeCache } from "../src/internal/gateway/prepare.js";
-import { GatewayTransport, MAX_SEAL_REDIRECTS, rank, SEAL_HEADER, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
+import { fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, PROJECT_HEADER, REPO_HEADER, Routes, SEAL_HEADER, type Caller } from "../src/internal/gateway/routed.js";
+import { GatewayTransport, MAX_SEAL_REDIRECTS, rank, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
 import { shapeOf } from "../src/internal/transport/transport.js";
-import type { Catalog, Fetch, Policy } from "../src/options.js";
+import type { Catalog, Fetch, ModelPin, Policy } from "../src/options.js";
+import { SDK_VERSION } from "../src/version.js";
 import type { Pin } from "../../verifier/src/index.js";
 import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, UsageError, type VerificationReport, type Verifier } from "../../verifier/src/index.js";
 import { createEhbpPeer, fetchOf, type EhbpPeer } from "./helpers/ehbp-peer.js";
@@ -113,77 +116,6 @@ describe("catalog", () => {
         throw new TypeError("fetch failed");
       }),
     ).rejects.toBeInstanceOf(NetworkError);
-  });
-
-  it("rejects a caller that has already given up before starting any fetch", async () => {
-    let fetches = 0;
-    const cache = new CatalogCache(async () => {
-      fetches++;
-      return catalogOf({});
-    });
-    const gone = new AbortController();
-    gone.abort(new Error("gone"));
-    await expect(cache.get(gone.signal)).rejects.toThrow(/gone/);
-    expect(fetches).toBe(0);
-  });
-
-  it("fetches on first use, shares the fetch, retries a failure on the next use, and keeps a success", async () => {
-    let fetches = 0;
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const cache = new CatalogCache(async () => {
-      fetches++;
-      await gate;
-      if (fetches === 1) throw new NetworkError("gateway unavailable");
-      return catalogOf({ m: { repo: "tinfoilsh/m", hosts: ["a.example"] } });
-    });
-    const controller = new AbortController();
-    const waiter = cache.get(controller.signal);
-    const results = [cache.get(), cache.get(), cache.get()];
-    controller.abort(new Error("gave up"));
-    await expect(waiter).rejects.toThrow(/gave up/);
-    release();
-    for (const r of results) await expect(r).rejects.toThrow(/gateway unavailable/);
-    expect(fetches).toBe(1);
-    expect((await cache.get()).has("m")).toBe(true);
-    expect((await cache.get()).has("m")).toBe(true);
-    expect(fetches).toBe(2);
-  });
-
-  it("refreshes on use after the interval without blocking, and keeps the catalog over a failed refresh", async () => {
-    let now = Date.parse("2026-11-04T00:00:00Z");
-    const clock = () => new Date(now);
-    const catalogs: (Catalog | undefined)[] = [catalogOf({ old: { repo: "tinfoilsh/old", hosts: ["a.example"] } }), undefined, catalogOf({ new: { repo: "tinfoilsh/new", hosts: ["b.example"] } })];
-    const releases: (() => void)[] = [];
-    let fetches = 0;
-    const cache = new CatalogCache(async () => {
-      const n = fetches++;
-      await new Promise<void>((resolve) => releases.push(resolve));
-      const catalog = catalogs[n];
-      if (catalog === undefined) throw new NetworkError("gateway unavailable");
-      return catalog;
-    }, clock);
-    const first = cache.get();
-    releases.shift()!();
-    expect((await first).has("old")).toBe(true);
-    now += CATALOG_REFRESH_INTERVAL_MS - 1;
-    expect((await cache.get()).has("old")).toBe(true);
-    expect(fetches).toBe(1);
-    now += 1;
-    expect((await cache.get()).has("old")).toBe(true);
-    expect((await cache.get()).has("old")).toBe(true);
-    expect(fetches).toBe(2);
-    now += CATALOG_REFRESH_INTERVAL_MS + 1;
-    releases.shift()!();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect((await cache.get()).has("old")).toBe(true);
-    expect(fetches).toBe(2);
-    now += CATALOG_REFRESH_INTERVAL_MS;
-    expect((await cache.get()).has("old")).toBe(true);
-    expect(fetches).toBe(3);
-    releases.shift()!();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect((await cache.get()).has("new")).toBe(true);
   });
 });
 
@@ -723,6 +655,140 @@ describe("rank", () => {
   });
 });
 
+/** Labels as a gateway that picks replicas names them: tokens with the syntax of a host name, which name no host. */
+const FIRST = "0123456789abcdef0123456789abcdef";
+const SECOND = "fedcba9876543210fedcba9876543210";
+const THIRD = "00112233445566778899aabbccddeeff";
+
+describe("fetchReplica", () => {
+  const nonce = new Uint8Array(32).fill(0x6e);
+  const NONCE_HEX = "6e".repeat(32);
+  const caller: Caller = { model: "m", authorization: "Bearer key" };
+  /** A gateway that answers each request with `respond`, recording what it was asked. */
+  function gatewayAnswering(respond: (url: URL) => Response): { fetch: Fetch; asked: { url: string; headers: Headers; init: RequestInit | undefined }[] } {
+    const asked: { url: string; headers: Headers; init: RequestInit | undefined }[] = [];
+    return {
+      asked,
+      fetch: async (input, init) => {
+        asked.push({ url: String(input), headers: new Headers(init?.headers), init });
+        return respond(new URL(String(input)));
+      },
+    };
+  }
+  const answer = (headers: HeadersInit = { [SEAL_HEADER]: FIRST, [PROJECT_HEADER]: "tinfoil-inference/m" }, status = 200): Response => new Response("document", { status, headers });
+
+  it("asks the gateway with what it routes a request by, and reads the replica's label, entry and document from its answer", async () => {
+    const mounted = gatewayAnswering(() => answer());
+    const picked = await fetchReplica("https://gateway.example/mount/", caller, "prefix", nonce, ["a", "b.example:8443"], mounted.fetch);
+    expect(mounted.asked.map((a) => a.url)).toEqual([`https://gateway.example/mount/replica-attestation?nonce=${NONCE_HEX}&exclude=a,b.example%3A8443`]);
+    const { headers, init } = mounted.asked[0]!;
+    expect([headers.get(MODEL_HEADER), headers.get("authorization"), headers.get(CACHE_PREFIX_HEADER)]).toEqual(["m", "Bearer key", "prefix"]);
+    // The SDK's identity headers, as on an attestation fetch, and none of the runtime's own credentials.
+    expect([headers.get("tinfoil-sdk"), headers.get("tinfoil-sdk-version")]).toEqual(["tinfoil-js", SDK_VERSION]);
+    expect([init?.method, init?.credentials, init?.redirect]).toEqual(["GET", "omit", "manual"]);
+    expect(picked.label).toBe(FIRST);
+    expect(picked.entry).toEqual({ repo: "", project: "tinfoil-inference/m", hosts: [FIRST] });
+    expect(new TextDecoder().decode(picked.document)).toBe("document");
+
+    // No credential is invented for a caller without one, and nothing is excluded before a replica failed.
+    const root = gatewayAnswering(() => answer({ [SEAL_HEADER]: FIRST, [REPO_HEADER]: "tinfoilsh/m" }));
+    const bare = await fetchReplica("https://gateway.example/", { model: "m", authorization: "" }, "", nonce, [], root.fetch);
+    expect(root.asked[0]!.url).toBe(`https://gateway.example/replica-attestation?nonce=${NONCE_HEX}`);
+    expect([root.asked[0]!.headers.has("authorization"), root.asked[0]!.headers.has(CACHE_PREFIX_HEADER)]).toEqual([false, false]);
+    expect(bare.entry).toEqual({ repo: "tinfoilsh/m", project: "", hosts: [FIRST] });
+  });
+
+  it("reports an answer that names no single replica, or an error status, as a network error, and a model that the gateway doesn't serve as the caller's to fix", async () => {
+    const twice = new Headers();
+    twice.append(SEAL_HEADER, FIRST);
+    twice.append(SEAL_HEADER, SECOND);
+    const failures: [string, () => Response][] = [
+      ["no label", () => answer({})],
+      ["two labels", () => answer(twice)],
+      ["a label that is no host name", () => answer({ [SEAL_HEADER]: "a/b" })],
+      ["a label with a scheme", () => answer({ [SEAL_HEADER]: "https://replica.example" })],
+      ["an error status", () => answer(undefined, 503)],
+      ["a redirect to plain HTTP", () => answer({ location: "http://gateway.example/replica-attestation" }, 302)],
+    ];
+    for (const [what, respond] of failures) {
+      await expect(fetchReplica("https://gateway.example/", caller, "", nonce, [], gatewayAnswering(respond).fetch), what).rejects.toBeInstanceOf(NetworkError);
+    }
+    const unserved = fetchReplica("https://gateway.example/", caller, "", nonce, [], gatewayAnswering(() => answer(undefined, 404)).fetch);
+    await expect(unserved).rejects.toBeInstanceOf(ConfigurationError);
+    await expect(unserved).rejects.toThrow(/model "m" is not served by the gateway/);
+    const unreachable: Fetch = async () => {
+      throw new TypeError("fetch failed");
+    };
+    await expect(fetchReplica("https://gateway.example/", caller, "", nonce, [], unreachable)).rejects.toBeInstanceOf(NetworkError);
+    await expect(fetchReplica("https://gateway.example/", caller, "", nonce.subarray(0, 8), [], gatewayAnswering(() => answer()).fetch)).rejects.toBeInstanceOf(ConfigurationError);
+    // A fetch that the caller's signal stops rejects with the caller's reason, in no category.
+    const stalled: Fetch = (_input, init) => new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
+    const controller = new AbortController();
+    const stopped = fetchReplica("https://gateway.example/", caller, "", nonce, [], stalled, controller.signal);
+    const reason = new Error("gave up");
+    controller.abort(reason);
+    await expect(stopped).rejects.toBe(reason);
+  });
+
+  it("keeps the credential on the gateway's origin when a redirect leaves it", async () => {
+    const hops: Record<string, string> = {
+      "https://gateway.example/replica-attestation": "https://gateway.example/moved",
+      "https://gateway.example/moved": "https://elsewhere.example/replica-attestation",
+      "https://elsewhere.example/replica-attestation": "https://gateway.example/back",
+    };
+    const g = gatewayAnswering((url) => {
+      const location = hops[url.origin + url.pathname];
+      return location === undefined ? answer() : answer({ location }, 302);
+    });
+    expect((await fetchReplica("https://gateway.example/", caller, "prefix", nonce, [], g.fetch)).label).toBe(FIRST);
+    expect(g.asked.map((a) => [new URL(a.url).origin + new URL(a.url).pathname, a.headers.get("authorization"), a.headers.get(MODEL_HEADER)])).toEqual([
+      ["https://gateway.example/replica-attestation", "Bearer key", "m"],
+      ["https://gateway.example/moved", "Bearer key", "m"],
+      ["https://elsewhere.example/replica-attestation", null, "m"],
+      ["https://gateway.example/back", null, "m"],
+    ]);
+  });
+});
+
+describe("Routes", () => {
+  const replica = (host: string) => ({ host, ref: "tinfoil-inference/m", model: "m" });
+
+  it("keeps a bounded number of replicas for a caller, giving up the oldest", () => {
+    const routes = new Routes();
+    const caller: Caller = { model: "m", authorization: "" };
+    for (let i = 0; i <= MAX_CALLER_REPLICAS; i++) routes.learn(caller, replica(`r${i}.example`));
+    // A replica that is already known takes no second place.
+    routes.learn(caller, replica("r1.example"));
+    const known = routes.of(caller).map((r) => r.host);
+    expect(known).toHaveLength(MAX_CALLER_REPLICAS);
+    expect(known[0]).toBe("r1.example");
+    expect(known[known.length - 1]).toBe(`r${MAX_CALLER_REPLICAS}.example`);
+    routes.forget(caller, replica("r1.example"));
+    expect(routes.of(caller).map((r) => r.host)).not.toContain("r1.example");
+    // The same label under another reference is another replica.
+    routes.learn(caller, { ...replica("r2.example"), ref: "tinfoil-inference/other" });
+    expect(routes.of(caller).filter((r) => r.host === "r2.example")).toHaveLength(2);
+  });
+
+  it("keeps each caller's replicas apart, and a bounded number of callers, giving up one for a new one", () => {
+    const routes = new Routes();
+    const callerOf = (i: number): Caller => ({ model: "m", authorization: `Bearer ${i}` });
+    routes.learn(callerOf(0), replica("first.example"));
+    expect(routes.of({ model: "other", authorization: "Bearer 0" })).toEqual([]);
+    expect(routes.of({ model: "m", authorization: "" })).toEqual([]);
+    // A caller without a replica left takes no place in the table.
+    const gone: Caller = { model: "gone", authorization: "" };
+    routes.learn(gone, replica("gone.example"));
+    routes.forget(gone, replica("gone.example"));
+    for (let i = 1; i < MAX_CALLERS; i++) routes.learn(callerOf(i), replica("r.example"));
+    expect(routes.of(callerOf(0))).toHaveLength(1);
+    routes.learn(callerOf(MAX_CALLERS), replica("r.example"));
+    const kept = Array.from({ length: MAX_CALLERS + 1 }, (_, i) => routes.of(callerOf(i)).length).reduce((total, n) => total + n, 0);
+    expect(kept).toBe(MAX_CALLERS);
+    expect(routes.of(callerOf(MAX_CALLERS))).toHaveLength(1);
+  });
+});
+
 describe("GatewayTransport", () => {
   /** One EHBP peer per replica host, each with its own key, so a body sealed to the wrong replica can't be opened. */
   const peers = new Map<string, EhbpPeer>();
@@ -768,7 +834,7 @@ describe("GatewayTransport", () => {
   }
 
   beforeAll(async () => {
-    for (const host of [...HOSTS, "only.example"]) {
+    for (const host of [...HOSTS, "only.example", FIRST, SECOND, THIRD]) {
       peers.set(host, await createEhbpPeer((seen) => ({ headers: { "content-type": "application/json" }, body: JSON.stringify({ path: seen.path, host, sealed: seen.sealed, text: new TextDecoder().decode(seen.body) }) })));
     }
   });
@@ -1167,36 +1233,6 @@ describe("GatewayTransport", () => {
     ]);
   });
 
-  it("refuses a model that a catalog refresh adds unless it is pinned, without contacting a replica", async () => {
-    let now = Date.parse("2026-11-04T00:00:00Z");
-    let served: Record<string, { repo: string; hosts: string[] }> = { [MODEL]: { repo: "tinfoilsh/test", hosts: HOSTS } };
-    const documents: string[] = [];
-    const g = gateway();
-    const t = transport({
-      policy: await GatewayPolicy.create(new Map([...PINS, ["later", { repo: "tinfoilsh/later" }]]), undefined, fixed(perHost())),
-      gatewayFetch: g.fetch,
-      catalog: undefined,
-      catalogFetch: async () => new Response(JSON.stringify(served), { headers: { "content-type": "application/json" } }),
-      clock: () => new Date(now),
-      documentFetch: async (input) => {
-        documents.push(enclaveOf(input));
-        return new Response(enclaveOf(input));
-      },
-    });
-    const servedNow = (model: string): Promise<boolean> => t.ensureVerified(model).then(() => true, () => false);
-    expect(await servedNow("later")).toBe(false);
-    served = { ...served, later: { repo: "tinfoilsh/later", hosts: HOSTS }, added: { repo: "tinfoilsh/added", hosts: HOSTS } };
-    now += CATALOG_REFRESH_INTERVAL_MS;
-    // The first use after the interval starts the refresh; a later one sees its result.
-    for (let i = 0; i < 50 && !(await servedNow("later")); i++) await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(await servedNow("later")).toBe(true);
-    const verified = documents.length;
-    await expect(t.ensureVerified("added")).rejects.toThrow(/model "added" is not pinned/);
-    await expect(t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: '{"model":"added"}', headers: { "content-type": "application/json" } })).rejects.toBeInstanceOf(ConfigurationError);
-    expect(documents).toHaveLength(verified);
-    expect(g.seen).toEqual([]);
-  });
-
   it("replays once after a replica rotates its key, naming the replica on every attempt", async () => {
     const stale = await (await Identity.generate()).getPublicKeyHex();
     let verifications = 0;
@@ -1259,5 +1295,274 @@ describe("GatewayTransport", () => {
     const u = transport({ policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())), gatewayFetch: observing });
     const sent = new Request("https://gateway.example/v1/chat/completions", { method: "POST", body: '{"model":"test-model"}', headers: { "content-type": "application/json" }, signal: late.signal });
     await expect(u.fetch(sent)).rejects.toThrow(/too slow/);
+  });
+
+  describe("when the gateway picks replicas", () => {
+    /** One request for a replica, as the gateway received it. */
+    interface Pick {
+      readonly model: string | null;
+      readonly authorization: string | null;
+      readonly prefix: string | null;
+      readonly exclude: string | null;
+      readonly nonce: string | null;
+    }
+
+    /**
+     * A transport without a catalog, over a gateway that picks replicas. The
+     * gateway answers the nth request for a replica with the nth of
+     * `answers`, and every later one with the last, with the replica's label
+     * as its document and `entry` as what to verify it against. A replica
+     * verifies unless it is in `broken`, for an hour of `now`, and its
+     * report carries its label as its code tag. `reroute` makes the gateway
+     * answer a sealed request with a 412 that names another replica.
+     */
+    async function picking(answers: string[], options: { modelPins?: Map<string, ModelPin>; entry?: Record<string, string> } = {}) {
+      const state = {
+        answers,
+        picks: [] as Pick[],
+        /** The replicas whose attestation was fetched through the relay, by label. */
+        relayed: [] as string[],
+        /** Every URL that the transport fetched, for attestation or with a request. */
+        urls: [] as string[],
+        broken: new Set<string>(),
+        /** How many documents of each replica were verified, and the pin of each. */
+        verified: [] as { label: string; pin: Pin }[],
+        now: Date.now(),
+        reroute: (_seal: string): string | undefined => undefined,
+        /** What the gateway waits for before it answers a request for a replica. */
+        held: Promise.resolve(),
+      };
+      const tagged = {
+        checkPinVerifiability: () => {},
+        verifyV3At: async (doc: Uint8Array, _nonce: Uint8Array, pin: Pin) => {
+          const label = new TextDecoder().decode(doc);
+          state.verified.push({ label, pin });
+          if (state.broken.has(label)) throw new Error(`the document of ${label} fails verification`);
+          return verifiedReport({
+            cryptoMaterial: [
+              { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) },
+              { id: "hpke", format: KEY_X25519_HPKE_V1_FORMAT, data: keyOf(label) },
+            ],
+            tlsPublicKeyFP: "ab".repeat(32),
+            hpkePublicKey: keyOf(label),
+            codeTag: label,
+            freshnessExpiresAt: new Date(state.now + 3_600_000),
+          });
+        },
+      } as unknown as Verifier;
+      const g = gateway((seal) => state.reroute(seal));
+      const t = new GatewayTransport({
+        baseURL: "https://gateway.example/",
+        policy: await GatewayPolicy.create(options.modelPins ?? PINS, undefined, fixed(tagged)),
+        secret: "test-secret",
+        sleep: async () => {},
+        clock: () => new Date(state.now),
+        ehbp: {
+          fetch: async (input, init) => {
+            state.urls.push(input instanceof Request ? input.url : String(input));
+            return g.fetch(input, init);
+          },
+        },
+        documentFetch: async (input, init) => {
+          const url = new URL(String(input));
+          state.urls.push(url.href);
+          if (url.pathname !== "/replica-attestation") {
+            state.relayed.push(enclaveOf(input));
+            return new Response(enclaveOf(input));
+          }
+          const headers = new Headers(init?.headers);
+          state.picks.push({ model: headers.get(MODEL_HEADER), authorization: headers.get("authorization"), prefix: headers.get(CACHE_PREFIX_HEADER), exclude: url.searchParams.get("exclude"), nonce: url.searchParams.get("nonce") });
+          const label = state.answers[Math.min(state.picks.length, state.answers.length) - 1]!;
+          await state.held;
+          return new Response(label, { headers: { [SEAL_HEADER]: label, ...(options.entry ?? { [REPO_HEADER]: "tinfoilsh/test" }) } });
+        },
+      });
+      /** Sends a request for the model with the credential and the cache prefix, and returns the label of the replica that answered it. */
+      const request = async (authorization: string, prefix: string, model = MODEL): Promise<string> => {
+        const headers = new Headers({ [MODEL_HEADER]: model });
+        if (authorization !== "") headers.set("authorization", authorization);
+        if (prefix !== "") headers.set(CACHE_PREFIX_HEADER, prefix);
+        const res = await t.fetch("https://gateway.example/v1/files", { headers });
+        expect(res.status).toBe(200);
+        return ((await res.json()) as { host: string }).host;
+      };
+      const verifications = (label: string): number => state.verified.filter((v) => v.label === label).length;
+      return Object.assign(state, { t, g, request, verifications });
+    }
+
+    const tagOf = (r: VerificationReport | undefined): string | undefined => (r?.verifiedFacts as { codeTag?: string } | undefined)?.codeTag;
+
+    it("asks the gateway for a caller's first replica, verifies it from the answer's document, and seals to it", async () => {
+      const p = await picking([FIRST]);
+      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      // The gateway is asked with what it routes a request by.
+      expect(p.picks).toEqual([{ model: MODEL, authorization: "Bearer one", prefix: "prefix", exclude: null, nonce: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+      // The replica is verified from the document that came with its label, under the policy resolved from what the answer names.
+      expect(p.verified).toEqual([{ label: FIRST, pin: { repo: "tinfoilsh/test", project: "" } }]);
+      expect(p.relayed).toEqual([]);
+      expect(p.g.seen).toEqual([{ seal: FIRST, enclave: `https://${FIRST}`, model: MODEL, prefix: "prefix" }]);
+
+      // A caller with a replica asks for no other, whatever the prefix.
+      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      expect(await p.request("Bearer one", "another prefix")).toBe(FIRST);
+      expect(await p.request("Bearer one", "")).toBe(FIRST);
+      expect(p.picks).toHaveLength(1);
+
+      // Each credential is given its own replicas; a replica that already verified is not verified again.
+      expect(await p.request("Bearer two", "prefix")).toBe(FIRST);
+      expect(p.picks[1]).toMatchObject({ model: MODEL, authorization: "Bearer two", prefix: "prefix" });
+      expect(p.verifications(FIRST)).toBe(1);
+
+      // Without a request there is no credential and no prefix to ask with.
+      expect(tagOf(await p.t.ensureVerified(MODEL))).toBe(FIRST);
+      expect(p.picks[2]).toMatchObject({ model: MODEL, authorization: null, prefix: null, exclude: null });
+      await p.t.ensureVerified(MODEL);
+      expect(await p.request("", "")).toBe(FIRST);
+      expect(p.picks).toHaveLength(3);
+      expect(new Set(p.picks.map((pick) => pick.nonce)).size).toBe(3);
+
+      // A label is never resolved or connected to: everything went to the gateway.
+      expect(p.urls.length).toBeGreaterThan(0);
+      expect([...new Set(p.urls.map((url) => new URL(url).origin))]).toEqual(["https://gateway.example"]);
+      expect(p.t.replicas()).toMatchObject([{ host: FIRST, reference: "tinfoilsh/test", pinnedModel: MODEL, models: [MODEL] }]);
+    });
+
+    it("keeps the replicas that the gateway moves a caller to", async () => {
+      const p = await picking([FIRST]);
+      p.reroute = (seal) => (seal === FIRST ? SECOND : undefined);
+      expect(await p.request("Bearer one", "moved")).toBe(SECOND);
+      // The request is sealed again to the replica that the gateway names, whose document is relayed with its label.
+      expect(p.g.seen.map((seen) => seen.seal)).toEqual([FIRST, SECOND]);
+      expect(p.relayed).toEqual([SECOND]);
+      expect(p.verifications(SECOND)).toBe(1);
+
+      p.reroute = () => undefined;
+      // A prefix stays on the replica that it was moved to, and another goes to its own first of the replicas known.
+      expect(await p.request("Bearer one", "moved")).toBe(SECOND);
+      for (const prefix of ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"]) {
+        expect(await p.request("Bearer one", prefix), prefix).toBe((await rank([FIRST, SECOND], prefix, undefined))[0]);
+      }
+      // Replicas learnt from the gateway's answers need no new request for one, and no new verification.
+      expect(p.picks).toHaveLength(1);
+      expect(p.verified).toHaveLength(2);
+    });
+
+    it("fails a request that the gateway moves to a replica that doesn't verify, and sends nothing to it", async () => {
+      const p = await picking([FIRST]);
+      p.broken.add(SECOND);
+      p.reroute = (seal) => (seal === FIRST ? SECOND : undefined);
+      const moved = p.request("Bearer one", "moved");
+      await expect(moved).rejects.toBeInstanceOf(AttestationError);
+      await expect(moved).rejects.toThrow(new RegExp(`following gateway route to enclave ${SECOND}`));
+      expect(p.g.seen.map((seen) => seen.seal)).toEqual([FIRST]);
+      // The replica that failed is not one of the caller's.
+      p.reroute = () => undefined;
+      expect(await p.request("Bearer one", "moved")).toBe(FIRST);
+    });
+
+    it("leaves a replica that fails verification out of the next answer, a bounded number of times", async () => {
+      const p = await picking([FIRST, SECOND, THIRD]);
+      p.broken.add(FIRST).add(SECOND);
+      expect(await p.request("Bearer one", "")).toBe(THIRD);
+      expect(p.picks.map((pick) => pick.exclude)).toEqual([null, FIRST, `${FIRST},${SECOND}`]);
+      expect(new Set(p.picks.map((pick) => pick.nonce)).size).toBe(3);
+      // Nothing is sent to a replica that failed verification.
+      expect(p.g.seen.map((seen) => seen.seal)).toEqual([THIRD]);
+
+      const never = await picking([FIRST]);
+      never.broken.add(FIRST);
+      const failed = never.request("", "");
+      await expect(failed).rejects.toBeInstanceOf(AttestationError);
+      await expect(failed).rejects.toThrow(new RegExp(`the document of ${FIRST} fails verification`));
+      expect(never.picks).toHaveLength(MAX_PICK_ATTEMPTS);
+      expect(never.g.seen).toEqual([]);
+      expect(never.t.replicas()).toMatchObject([{ host: FIRST, current: undefined, models: [] }]);
+    });
+
+    it("replaces a replica of a caller that no longer verifies", async () => {
+      const p = await picking([FIRST, SECOND]);
+      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      p.broken.add(FIRST);
+      // A verification that is still valid is not made again.
+      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      p.now += 2 * 3_600_000;
+      // A replica whose verification ran out and fails is given up for a new one.
+      expect(await p.request("Bearer one", "prefix")).toBe(SECOND);
+      expect(p.relayed).toContain(FIRST);
+      expect(p.picks).toHaveLength(2);
+      expect(await p.request("Bearer one", "prefix")).toBe(SECOND);
+      expect(p.picks).toHaveLength(2);
+    });
+
+    it("moves on, on a reverify, from a replica that loses its verification", async () => {
+      const p = await picking([FIRST, SECOND]);
+      expect(tagOf(await p.t.ensureVerified(MODEL))).toBe(FIRST);
+      expect(tagOf(await p.t.reverify(MODEL))).toBe(FIRST);
+      expect(p.relayed).toEqual([FIRST]);
+      p.broken.add(FIRST);
+      // A replica whose verification an attestation failure discards is given up for another.
+      expect(tagOf(await p.t.reverify(MODEL))).toBe(SECOND);
+      expect(p.picks).toHaveLength(2);
+      // With no replica that verifies, the failure is the outcome.
+      p.broken.add(SECOND);
+      await expect(p.t.reverify(MODEL)).rejects.toBeInstanceOf(AttestationError);
+      expect(p.picks.length).toBeLessThanOrEqual(2 + MAX_PICK_ATTEMPTS);
+    });
+
+    it("resolves the policy from what the answer names, before it verifies the document or seals anything", async () => {
+      const PROJECT = "tinfoil-inference/test";
+      const refused: [string, Map<string, ModelPin> | undefined, Record<string, string>, typeof ConfigurationError | typeof AttestationError, RegExp][] = [
+        ["an unpinned model that the gateway names only a repository for", new Map(), { [REPO_HEADER]: "tinfoilsh/test" }, ConfigurationError, /is not pinned and has no valid bare tinfoil-inference\/ project/],
+        ["an unpinned model that the gateway names nothing for", new Map(), {}, ConfigurationError, /is not pinned/],
+        ["an unpinned model that the gateway names a project of another namespace for", new Map(), { [PROJECT_HEADER]: "tinfoilsh/test" }, ConfigurationError, /is not pinned/],
+        ["an unpinned model that the gateway names a project revision for", new Map(), { [PROJECT_HEADER]: `${PROJECT}@r1` }, ConfigurationError, /is not pinned/],
+        ["a model pinned to a project that the gateway names only a repository for", new Map([[MODEL, { project: PROJECT }]]), { [REPO_HEADER]: "tinfoilsh/test" }, ConfigurationError, /no valid bare tinfoil-inference\/ project/],
+        ["a model pinned to a project that the gateway names another project for", new Map([[MODEL, { project: PROJECT }]]), { [PROJECT_HEADER]: "tinfoil-inference/other" }, AttestationError, /expected project "tinfoil-inference\/test", gateway offered "tinfoil-inference\/other"/],
+        ["a model pinned to a repository that the gateway names another repository for", new Map([[MODEL, { repo: "tinfoilsh/test" }]]), { [REPO_HEADER]: "tinfoilsh/other" }, AttestationError, /expected repository "tinfoilsh\/test", gateway offered "tinfoilsh\/other"/],
+      ];
+      for (const [what, modelPins, entry, category, message] of refused) {
+        const p = await picking([FIRST], { modelPins, entry });
+        const sent = p.t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY, headers: { "content-type": "application/json" } });
+        await expect(sent, what).rejects.toBeInstanceOf(category);
+        await expect(sent, what).rejects.toThrow(message);
+        await expect(p.t.ensureVerified(MODEL), what).rejects.toBeInstanceOf(category);
+        expect(p.picks, what).toHaveLength(2);
+        expect(p.verified, what).toEqual([]);
+        expect(p.g.seen, what).toEqual([]);
+        expect(p.t.replicas(), what).toEqual([]);
+      }
+
+      const DIGEST = `sha256:${"cd".repeat(32)}`;
+      const served: [string, Map<string, ModelPin> | undefined, Record<string, string>, Pin][] = [
+        ["an unpinned model, against the project that the gateway names alone", new Map(), { [PROJECT_HEADER]: PROJECT, [REPO_HEADER]: "tinfoilsh/test" }, { repo: "", project: PROJECT }],
+        ["a model pinned to a project, against the complete pinned reference", new Map([[MODEL, { project: `${PROJECT}@r2@${DIGEST}` }]]), { [PROJECT_HEADER]: PROJECT }, { repo: "", project: `${PROJECT}@r2@${DIGEST}` }],
+        ["a model pinned to a repository, against the pin and not the project that the gateway also names", new Map([[MODEL, { repo: "tinfoilsh/test@v1" }]]), { [PROJECT_HEADER]: PROJECT, [REPO_HEADER]: "tinfoilsh/test" }, { repo: "tinfoilsh/test@v1", project: "" }],
+      ];
+      for (const [what, modelPins, entry, pin] of served) {
+        const p = await picking([FIRST], { modelPins, entry });
+        const res = await p.t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY, headers: { "content-type": "application/json", authorization: SPEC_AUTHORIZATION } });
+        expect(res.status, what).toBe(200);
+        expect(await res.json(), what).toMatchObject({ host: FIRST, sealed: true });
+        expect(p.verified, what).toEqual([{ label: FIRST, pin }]);
+        expect(p.picks, what).toEqual([{ model: MODEL, authorization: SPEC_AUTHORIZATION, prefix: SPEC_PREFIX, exclude: null, nonce: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+      }
+    });
+
+    it("stops asking the gateway once it is closed", async () => {
+      const p = await picking([FIRST]);
+      let release = (): void => {};
+      p.held = new Promise<void>((resolve) => (release = resolve));
+      const closing = p.request("", "");
+      for (let i = 0; i < 50 && p.picks.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(p.picks).toHaveLength(1);
+      // The answer arrives after the close: its replica is not verified, and the gateway is not asked for another.
+      p.t.close();
+      release();
+      await expect(closing).rejects.toThrow(/client is closed/);
+      await expect(p.t.ensureVerified(MODEL)).rejects.toThrow(/client is closed/);
+      expect(p.picks).toHaveLength(1);
+      expect(p.verified).toEqual([]);
+      expect(p.g.seen).toEqual([]);
+    });
   });
 });

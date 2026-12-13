@@ -423,7 +423,7 @@ describe("public surface", () => {
 
   it("checks gateway client options before any network I/O", async () => {
     const fetches = countingFetch();
-    const seams = { catalogFetch: fetches.fetch, documentFetch: fetches.fetch };
+    const seams = { documentFetch: fetches.fetch };
     await expect(createGatewayHTTPClient({ modelPins: new Map([["m", { repo: "tinfoilsh/m" }]]), url: "http://gateway.example/v1/" }, seams)).rejects.toBeInstanceOf(surface.ConfigurationError);
     await expect(createGatewayHTTPClient({ modelPins: new Map([["m", { repo: "other/m" }]]) }, seams)).rejects.toBeInstanceOf(surface.ConfigurationError);
     expect(fetches.calls).toBe(0);

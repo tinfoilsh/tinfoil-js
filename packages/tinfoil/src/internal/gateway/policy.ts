@@ -1,8 +1,9 @@
 /**
  * What a model's replicas are verified against, and under which policy: the
  * project or repository that the caller pinned for the model, or without a
- * pin the trusted project that the catalog names. The untrusted catalog
- * supplies the replica hosts.
+ * pin the trusted project that the model's entry names. The entry is
+ * untrusted: a caller's catalog supplies it with the replica hosts, and a
+ * gateway that picks replicas names it with each replica.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */

@@ -28,9 +28,8 @@ import type { CallOptions, Catalog, Fetch, GatewayOptions, ReplicaVerification }
  */
 export const DEFAULT_GATEWAY_URL = "https://inference-gateway.tinfoil.sh/";
 
-/** @internal Seams for tests: the enclave client's, the catalog fetch, and the secret resolution. */
+/** @internal Seams for tests: the enclave client's, and the secret resolution. */
 export interface GatewayClientSeams extends Omit<EnclaveClientSeams, "tls"> {
-  readonly catalogFetch?: Fetch;
   readonly resolveSecret?: (explicit: string | undefined) => string;
 }
 
@@ -68,7 +67,6 @@ export async function createGatewayHTTPClient(options: GatewayOptions, seams: Ga
     verificationCheck: options.verificationCheck,
     onVerificationAttempt: options.onVerificationAttempt,
     secret,
-    catalogFetch: seams.catalogFetch,
     documentFetch: seams.documentFetch,
     clock: seams.clock,
     nonce: seams.nonce,
@@ -116,12 +114,12 @@ export class GatewayHTTPClient {
   }
 
   /**
-   * Checks the options and does no network I/O: the catalog is fetched and
-   * a model's replicas are verified on the model's first request, so an
-   * unreachable gateway fails there, and `modelPins` may name models that
-   * the catalog doesn't list. The client serves the models that `modelPins`
-   * names, and a model without a pin only from the `tinfoil-inference`
-   * config registry project that the catalog names for it. Without a
+   * Checks the options and does no network I/O: a model's replica is
+   * selected and verified on the model's first request, so an unreachable
+   * gateway fails there, and `modelPins` may name models that the gateway
+   * doesn't serve. The client serves the models that `modelPins` names, and
+   * a model without a pin only from the `tinfoil-inference` config registry
+   * project that the gateway, or the `catalog` option, names for it. Without a
    * non-empty `userCacheSecret`, the client uses the secret that is generated
    * once for the current runtime; when it can't be generated, because
    * `crypto.getRandomValues` throws, the promise rejects with that error
@@ -131,7 +129,13 @@ export class GatewayHTTPClient {
     return createGatewayHTTPClient(options ?? {}, {});
   }
 
-  /** The report of a verification valid now of a replica serving `model`, verifying replicas only if needed. */
+  /**
+   * The report of a verification valid now of a replica serving `model`,
+   * verifying replicas only if needed. Without a `catalog`, the replica is
+   * one that the gateway names for a caller without a credential, since no
+   * request carries one here: the gateway is asked for it when the client
+   * knows none.
+   */
   ensureVerified(model: string, options?: CallOptions): Promise<VerificationReport> {
     return this.#transport.ensureVerified(model, options?.signal);
   }
@@ -146,7 +150,8 @@ export class GatewayHTTPClient {
    * follows the rule that {@link EnclaveHTTPClient.reverify} describes, for
    * its replica: an {@link AttestationError} discards the replica's cached
    * verification, so that `reverify` moves on to the next replica, as
-   * `ensureVerified` then does, and a failure of any other category keeps it
+   * `ensureVerified` then does (without a `catalog`, one that the gateway is
+   * asked for), and a failure of any other category keeps it
    * while it is still valid. When no replica passes or keeps a valid
    * verification, it rejects with the last failure. A model that the client
    * doesn't serve is a {@link ConfigurationError}, and nothing is verified.

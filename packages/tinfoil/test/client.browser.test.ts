@@ -25,7 +25,7 @@ import * as browserEntry from "../src/index.browser.js";
 import * as openaiEntry from "../src/openai.js";
 import { createRealtimeWebSocket } from "../src/realtime.js";
 import { createWebSocket, pinnedWebSocketOptions } from "../src/websocket.js";
-import { createEhbpPeer, fetchOf, paced, type EhbpPeer } from "./helpers/ehbp-peer.js";
+import { createEhbpPeer, fetchOf, paced, type EhbpPeer, type Reply } from "./helpers/ehbp-peer.js";
 import { recordingFetch } from "./helpers/network.js";
 import { openAIOver } from "./helpers/openai.js";
 import { lastFacts, verifiedReport } from "./helpers/report.js";
@@ -74,13 +74,13 @@ function seams(): EnclaveClientSeams & RouterClientSeams {
 }
 
 beforeAll(async () => {
-  peer = await createEhbpPeer((seen) => {
+  peer = await createEhbpPeer((seen): Reply => {
     if (seen.path === "/sse") {
       sseEnded = false;
       return { headers: { "content-type": "text/event-stream" }, body: paced(["data: a\n\n", "data: b\n\n", "data: c\n\n"], 80, () => (sseEnded = true)) };
     }
-    if (seen.path === "/catalog") {
-      return { headers: { "content-type": "application/json" }, body: JSON.stringify({ "test-model": { repo: "tinfoilsh/test", hosts: ["replica.example"] } }) };
+    if (seen.path.startsWith("/replica-attestation?")) {
+      return { headers: { "X-Tinfoil-Seal": "replica.example", "X-Tinfoil-Repo": "tinfoilsh/test" }, body: new Uint8Array([1]) };
     }
     if (seen.path.endsWith("/chat/completions")) {
       return { headers: { "content-type": "application/json" }, body: JSON.stringify(completion(seen.sealed ? "sealed" : "plain")) };
@@ -358,9 +358,8 @@ describe("RouterHTTPClient in a browser", () => {
 });
 
 describe("the gateway in a browser", () => {
-  it("fetches the catalog, verifies a replica through the gateway, and seals a completion to it", async () => {
-    const peerFetch = fetchOf(peer);
-    const gatewaySeams = { ...seams(), catalogFetch: peerFetch, documentFetch: peerFetch };
+  it("asks the gateway for a replica, verifies it from the answer, and seals a completion to it", async () => {
+    const gatewaySeams = { ...seams(), documentFetch: fetchOf(peer) };
     const modelPins = new Map([["test-model", { repo: "tinfoilsh/test" }]]);
     const http = await createGatewayHTTPClient({ modelPins, url: "https://gateway.example/" }, { ...gatewaySeams, verifier: verifier(peer.publicKeyHex) });
     expect(http).toBeInstanceOf(GatewayHTTPClient);
@@ -369,7 +368,12 @@ describe("the gateway in a browser", () => {
     expect(reply.choices[0]!.message.content).toBe("sealed");
     const last = peer.seen[peer.seen.length - 1]!;
     expect(last.headers["x-tinfoil-enclave-url"]).toBe("https://replica.example");
+    expect(last.headers["x-tinfoil-seal"]).toBe("replica.example");
     expect(last.headers["x-tinfoil-model"]).toBe("test-model");
+    // The request for the replica carried the page's credential and named the model.
+    const asked = peer.seen[peer.seen.length - 2]!;
+    expect(asked.path).toMatch(/^\/replica-attestation\?nonce=[0-9a-f]{64}$/);
+    expect(asked.headers).toMatchObject({ "x-tinfoil-model": "test-model", authorization: "Bearer jwt" });
     const sent = JSON.parse(new TextDecoder().decode(last.body)) as Record<string, unknown>;
     expect(sent.cache_salt).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(ai.httpClient.replicas().map((r) => r.host)).toEqual(["replica.example"]);
