@@ -112,7 +112,7 @@ export function replicaAttestationURL(baseURL: string, nonce: Uint8Array, exclud
 
 /**
  * Asks the gateway at `baseURL` for a replica for `caller`'s request with
- * `prefix`, leaving out the replicas labelled in `exclude`, under the bounds
+ * `prefix`, leaving out the replicas labeled in `exclude`, under the bounds
  * of an attestation fetch. The request carries the model, the caller's
  * `Authorization` header and the cache prefix, each when there is one, and
  * the SDK's identity headers. The answer's label, project and repository

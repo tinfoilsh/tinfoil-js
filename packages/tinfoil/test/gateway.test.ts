@@ -1518,7 +1518,7 @@ describe("GatewayTransport", () => {
       for (const prefix of ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"]) {
         expect(await p.request("Bearer one", prefix), prefix).toBe((await rank([FIRST, SECOND], prefix, undefined))[0]);
       }
-      // Replicas learnt from the gateway's answers need no new request for one, and no new verification.
+      // Replicas learned from the gateway's answers need no new request for one, and no new verification.
       expect(p.picks).toHaveLength(1);
       expect(p.verified).toHaveLength(2);
     });
