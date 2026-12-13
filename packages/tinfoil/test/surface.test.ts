@@ -93,7 +93,7 @@ const ROUTER_CLIENT_MEMBERS: Members<surface.RouterHTTPClient> = {
   close: "method",
 };
 const ENCLAVE_CLIENT_MEMBERS: Members<surface.EnclaveHTTPClient> = { ...ROUTER_CLIENT_MEMBERS, trust: "getter" };
-const GATEWAY_CLIENT_MEMBERS: Members<surface.GatewayHTTPClient> = { fetch: "property", baseURL: "property", replicas: "method", models: "method", ensureVerified: "method", reverify: "method", close: "method" };
+const GATEWAY_CLIENT_MEMBERS: Members<surface.GatewayHTTPClient> = { fetch: "property", baseURL: "property", replicas: "method", ensureVerified: "method", reverify: "method", close: "method" };
 const UNVERIFIED_CLIENT_MEMBERS: Members<unsafeEntry.UnverifiedClient> = { fetch: "property", baseURL: "property", keyOrigin: "property" };
 /** What the OpenAI subclass adds to the OpenAI client. */
 const OPENAI_CLIENT_MEMBERS = { httpClient: "property", withOptions: "method" } as const satisfies Pick<Members<openaiEntry.OpenAIClient>, "httpClient" | "withOptions">;

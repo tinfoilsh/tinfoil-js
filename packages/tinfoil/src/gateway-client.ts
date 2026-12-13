@@ -75,10 +75,7 @@ export async function createGatewayHTTPClient(options: GatewayOptions, seams: Ga
     sleep: seams.sleep,
     ehbp: ehbpOptionsFor(options.fetch, seams),
   });
-  const client = construct(transport, baseURL, withOriginRestriction(transport.fetch, "", baseURL));
-  // An unreachable gateway fails here rather than on the first request.
-  await client.models({ signal: options.signal });
-  return client;
+  return construct(transport, baseURL, withOriginRestriction(transport.fetch, "", baseURL));
 }
 
 /**
@@ -119,28 +116,19 @@ export class GatewayHTTPClient {
   }
 
   /**
-   * Checks the options before any network I/O, then fetches the catalog
-   * before returning. The client serves the models that `modelPins` names,
-   * and a model without a pin only from the `tinfoil-inference` config
-   * registry project that the catalog names for it. A model's replicas are
-   * verified on its first request, so `modelPins` may name models that the
-   * catalog doesn't list. Without a
+   * Checks the options and does no network I/O: the catalog is fetched and
+   * a model's replicas are verified on the model's first request, so an
+   * unreachable gateway fails there, and `modelPins` may name models that
+   * the catalog doesn't list. The client serves the models that `modelPins`
+   * names, and a model without a pin only from the `tinfoil-inference`
+   * config registry project that the catalog names for it. Without a
    * non-empty `userCacheSecret`, the client uses the secret that is generated
    * once for the current runtime; when it can't be generated, because
    * `crypto.getRandomValues` throws, the promise rejects with that error
-   * unchanged, before any network I/O.
+   * unchanged.
    */
   static create(options?: GatewayOptions): Promise<GatewayHTTPClient> {
     return createGatewayHTTPClient(options ?? {}, {});
-  }
-
-  /**
-   * The catalog's models that the client's policy serves, sorted, without
-   * verifying replicas. A failed catalog refresh doesn't fail it; only the
-   * first fetch can.
-   */
-  models(options?: CallOptions): Promise<string[]> {
-    return this.#transport.models(options?.signal);
   }
 
   /** The report of a verification valid now of a replica serving `model`, verifying replicas only if needed. */
@@ -184,8 +172,8 @@ export class GatewayHTTPClient {
   }
 
   /**
-   * Refuses further use: `fetch`, `models`, `ensureVerified` and `reverify`
-   * reject with a {@link ConfigurationError} afterwards, and no replica is
+   * Refuses further use: `fetch`, `ensureVerified` and `reverify` reject
+   * with a {@link ConfigurationError} afterwards, and no replica is
    * verified again; `replicas` still reports the replicas' last attempts,
    * with no current verification.
    * Requests are sealed and sent through the runtime's fetch, or the `fetch`

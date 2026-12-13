@@ -264,7 +264,6 @@ describe("GatewayPolicy", () => {
     for (const model of ["repository", "elsewhere", "revision", "missing"]) {
       expect(() => policy.resolve(model, catalog), model).toThrow(ConfigurationError);
     }
-    expect([...catalog.keys()].filter((model) => policy.serves(model, catalog))).toEqual(["project", "pinned"]);
   });
 
   it("resolves only pinned models, against their pin, under the pin's policy or the gateway's", async () => {
@@ -296,8 +295,6 @@ describe("GatewayPolicy", () => {
     expect(() => policy.resolve("free", catalog)).toThrow(ConfigurationError);
     expect(() => policy.resolve("free", catalog)).toThrow(/is not pinned/);
     expect(() => policy.resolve("missing", catalog)).toThrow(ConfigurationError);
-    expect(policy.serves("pinned", catalog)).toBe(true);
-    expect(policy.serves("free", catalog)).toBe(false);
     expect(policy.verifierFor({ ref: "tinfoilsh/pinned@v1", model: "pinned" })).toBe(pinned);
     expect(policy.verifierFor({ ref: "tinfoilsh/inherits", model: "inherits" })).toBe(gateway);
 
@@ -341,7 +338,6 @@ describe("GatewayPolicy", () => {
     expect(() => policy.resolve("missing", catalog)).toThrow(ConfigurationError);
     expect(() => policy.resolve("swapped", catalog)).toThrow(AttestationError);
     expect(() => policy.resolve("swapped", catalog)).toThrow(/model "swapped": expected project "tinfoil-inference\/swapped", gateway offered "tinfoil-inference\/other"/);
-    expect([...catalog.keys()].filter((model) => policy.serves(model, catalog))).toEqual(["pinned", "inherits"]);
   });
 });
 
@@ -904,7 +900,7 @@ describe("GatewayTransport", () => {
     }
   });
 
-  it("verifies a model's replicas in a fixed order on demand and lists the models the policy serves", async () => {
+  it("verifies a model's replicas in a fixed order on demand", async () => {
     const order = await rank(HOSTS, MODEL, undefined);
     const attempts: string[] = [];
     const pins: Pin[] = [];
@@ -922,7 +918,6 @@ describe("GatewayTransport", () => {
         return host === order[1] ? new Response(host) : new Response("no", { status: 503 });
       },
     });
-    expect(await t.models()).toEqual(["other", MODEL]);
     const v = await t.ensureVerified(MODEL);
     expect(v.verifiedFacts?.hpkePublicKey).toBe(keyOf(order[1]!));
     expect([...new Set(attempts)]).toEqual([order[0], order[1]]);
@@ -1069,7 +1064,6 @@ describe("GatewayTransport", () => {
         return new Response(enclaveOf(input));
       },
     });
-    expect(await t.models()).toEqual([MODEL]);
     await expect(t.ensureVerified("free")).rejects.toThrow(ConfigurationError);
     await expect(t.ensureVerified("free")).rejects.toThrow(/model "free" is not pinned/);
     await expect(t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: '{"model":"free"}', headers: { "content-type": "application/json" } })).rejects.toThrow(/model "free" is not pinned/);
@@ -1086,7 +1080,6 @@ describe("GatewayTransport", () => {
       gatewayFetch: g.fetch,
       catalog: () => catalogOf({ [MODEL]: { repo: "tinfoilsh/test", project: "tinfoil-inference/test", hosts: ["only.example"] }, free: { repo: "tinfoilsh/free", hosts: HOSTS } }),
     });
-    expect(await t.models()).toEqual([MODEL]);
     const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY, headers: { "content-type": "application/json" } });
     expect(res.status).toBe(200);
     expect(pins).toEqual([{ repo: "", project: "tinfoil-inference/test" }]);
@@ -1190,24 +1183,18 @@ describe("GatewayTransport", () => {
         return new Response(enclaveOf(input));
       },
     });
-    expect(await t.models()).toEqual([MODEL]);
+    const servedNow = (model: string): Promise<boolean> => t.ensureVerified(model).then(() => true, () => false);
+    expect(await servedNow("later")).toBe(false);
     served = { ...served, later: { repo: "tinfoilsh/later", hosts: HOSTS }, added: { repo: "tinfoilsh/added", hosts: HOSTS } };
     now += CATALOG_REFRESH_INTERVAL_MS;
-    // The first listing after the interval starts the refresh; a later one sees its result.
-    for (let i = 0; i < 50 && !(await t.models()).includes("later"); i++) await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(await t.models()).toEqual(["later", MODEL]);
+    // The first use after the interval starts the refresh; a later one sees its result.
+    for (let i = 0; i < 50 && !(await servedNow("later")); i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(await servedNow("later")).toBe(true);
+    const verified = documents.length;
     await expect(t.ensureVerified("added")).rejects.toThrow(/model "added" is not pinned/);
     await expect(t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: '{"model":"added"}', headers: { "content-type": "application/json" } })).rejects.toBeInstanceOf(ConfigurationError);
-    expect(documents).toEqual([]);
+    expect(documents).toHaveLength(verified);
     expect(g.seen).toEqual([]);
-  });
-
-  it("rejects a model listing still waiting on the catalog when the transport closes", async () => {
-    const t = transport({ policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())), gatewayFetch: gateway().fetch });
-    const pending = t.models();
-    t.close();
-    await expect(pending).rejects.toThrow(/closed/);
-    await expect(t.models()).rejects.toThrow(/closed/);
   });
 
   it("replays once after a replica rotates its key, naming the replica on every attempt", async () => {

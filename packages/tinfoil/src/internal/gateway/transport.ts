@@ -83,16 +83,6 @@ export class GatewayTransport {
     this.fetch = (input, init) => this.#send(input, init);
   }
 
-  /** The catalog's models that the policy serves, sorted, without verifying replicas. */
-  async models(signal?: AbortSignal): Promise<string[]> {
-    if (this.#closed) throw closedError();
-    signal?.throwIfAborted();
-    const catalog = await this.#catalog(signal);
-    // A close while the catalog was read makes this listing reject like the rest.
-    if (this.#closed) throw closedError();
-    return [...catalog.keys()].filter((model) => this.#config.policy.serves(model, catalog)).sort();
-  }
-
   /**
    * The report of a valid verification of a replica serving `model`, trying
    * replicas in a fixed order for the model so repeated calls verify the
@@ -163,8 +153,8 @@ export class GatewayTransport {
 
   /**
    * Closes every replica's transport, including one still being built, and
-   * refuses further use: requests, the model listing and verification calls
-   * reject as closed, while {@link replicas} still reports the replicas.
+   * refuses further use: requests and verification calls reject as closed,
+   * while {@link replicas} still reports the replicas.
    * Closing again does nothing.
    */
   close(): void {

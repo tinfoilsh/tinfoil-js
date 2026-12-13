@@ -1,7 +1,7 @@
 /**
  * The gateway clients end to end against the local EHBP server standing in
- * for the gateway: option checks before any network I/O, the catalog fetched
- * before the factory returns, requests sealed to the verified replica with
+ * for the gateway: option checks and a factory without network I/O, the
+ * catalog fetched on first use, requests sealed to the verified replica with
  * the cache scope applied, the replica listing, and the OpenAI client over it.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -106,28 +106,30 @@ describe("GatewayHTTPClient.create", () => {
     expect(DEFAULT_GATEWAY_URL).toBe("https://inference-gateway.tinfoil.sh/");
   });
 
-  it("fetches the catalog before returning and reports an unreachable gateway as a network error", async () => {
+  it("does no network I/O, and reports an unreachable gateway as a network error on a model's first request", async () => {
     const unreachable = seams({
       catalogFetch: async () => {
         throw new TypeError("fetch failed");
       },
     });
-    await expect(createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { ...unreachable, verifier: verifier(gateway.publicKeyHex) })).rejects.toBeInstanceOf(NetworkError);
+    const cut = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { ...unreachable, verifier: verifier(gateway.publicKeyHex) });
+    await expect(cut.ensureVerified("test-model")).rejects.toBeInstanceOf(NetworkError);
     const s = seams();
     const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { ...s, verifier: verifier(gateway.publicKeyHex) });
-    expect(s.calls).toEqual(["https://gateway.example/catalog"]);
+    expect(s.calls).toEqual([]);
     expect(Object.keys(client)).toEqual(["fetch", "baseURL"]);
     expect(() => ((client as { baseURL: string }).baseURL = "https://evil.example/")).toThrow(TypeError);
     expect(client.baseURL).toBe(GATEWAY_URL);
-    expect(await client.models()).toEqual(["other", "test-model"]);
     expect(client.replicas()).toEqual([]);
     // Without a pin, a model that the catalog names by repository alone is not served.
     for (const modelPins of [undefined, new Map()]) {
       const unpinned = await createGatewayHTTPClient({ modelPins, url: GATEWAY_URL }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });
-      expect(await unpinned.models()).toEqual([]);
+      await expect(unpinned.ensureVerified("test-model")).rejects.toThrow(/model "test-model" is not pinned/);
     }
-    const supplied = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL, catalog: () => new Map() as Catalog }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });
-    expect(await supplied.models()).toEqual([]);
+    const counted = seams();
+    const supplied = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL, catalog: () => new Map() as Catalog }, { ...counted, verifier: verifier(gateway.publicKeyHex) });
+    await expect(supplied.ensureVerified("test-model")).rejects.toBeInstanceOf(ConfigurationError);
+    expect(counted.calls).toEqual([]);
     const bare = await createGatewayHTTPClient({ modelPins: PINS, url: "https://gateway.example" }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });
     expect(bare.baseURL).toBe(GATEWAY_URL);
     const padded = await createGatewayHTTPClient({ modelPins: PINS, url: "  https://gateway.example  " }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });
@@ -188,7 +190,6 @@ describe("GatewayHTTPClient", () => {
     const reason = new Error("gave up");
     const signal = AbortSignal.abort(reason);
     const before = s.calls.length;
-    await expect(client.models({ signal })).rejects.toBe(reason);
     await expect(client.ensureVerified("test-model", { signal })).rejects.toBe(reason);
     await expect(fetchCatalog("gateway.example", { signal })).rejects.toBe(reason);
     expect(s.calls).toHaveLength(before);
@@ -202,8 +203,8 @@ describe("GatewayHTTPClient", () => {
     await c.close();
     await c.close();
     expect(c.replicas()).toHaveLength(1);
-    await expect(c.models()).rejects.toThrow(/client is closed/);
-    await expect(c.ensureVerified("test-model")).rejects.toBeInstanceOf(ConfigurationError);
+    await expect(c.ensureVerified("test-model")).rejects.toThrow(/client is closed/);
+    await expect(c.reverify("test-model")).rejects.toBeInstanceOf(ConfigurationError);
     await expect(c.fetch(`${API_URL}chat/completions`, { method: "POST", body: '{"model":"test-model"}', headers: { "content-type": "application/json" } })).rejects.toThrow(/client is closed/);
     expect(own.calls).toHaveLength(fetched);
   });
@@ -213,7 +214,6 @@ describe("GatewayHTTPClient", () => {
     await expect(client.fetch(`${API_URL}realtime`, { headers: { upgrade: "websocket" } })).rejects.toThrow(/protocol upgrade/);
     await expect(client.fetch(`${API_URL}chat/completions`, { method: "POST", body: '{"model":"unknown"}', headers: { "content-type": "application/json" } })).rejects.toBeInstanceOf(ConfigurationError);
     // "other" is in the catalog, but this client has no pin for it.
-    expect(await client.models()).toEqual(["test-model"]);
     const before = s.calls.length;
     const sealed = gateway.seen.length;
     await expect(client.ensureVerified("other")).rejects.toThrow(/model "other" is not pinned/);
@@ -350,11 +350,11 @@ describe("GatewayHTTPClient with a network fetch", () => {
     const network = recordingFetch(toLocal());
     const s = seams({ ehbp: undefined });
     const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL, fetch: network.fetch }, { ...s, verifier: verifier(gateway.publicKeyHex) });
-    expect(s.calls).toEqual(["https://gateway.example/catalog"]);
-    expect(network.seen).toHaveLength(0);
+    expect(s.calls).toEqual([]);
 
     const res = await client.fetch(`${API_URL}chat/completions`, { method: "POST", body: '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}', headers: { "content-type": "application/json", "x-raw": "1", authorization: "Bearer k" } });
     expect(JSON.parse(await res.text())).toMatchObject({ model: "test-model", cache_salt: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(s.calls[0]).toBe("https://gateway.example/catalog");
     expect(s.calls.filter((c) => c.includes("tinfoil-attestation"))).toHaveLength(1);
     expect(network.seen).toHaveLength(1);
     const sealed = network.seen[0]!;

@@ -128,16 +128,6 @@ export class GatewayPolicy {
     return { hosts: entry.hosts, replica: { ref: pin.ref, model } };
   }
 
-  /** Whether the policy serves `model` from `catalog`. */
-  serves(model: string, catalog: Catalog): boolean {
-    try {
-      this.resolve(model, catalog);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   /** The policy that a replica of `r` is verified under: the policy of `r`'s pin, or the gateway's without one. */
   verifierFor(r: Omit<Replica, "host">): Verifier {
     return this.#pins.get(r.model)?.verifier ?? this.#verifier;

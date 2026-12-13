@@ -579,7 +579,7 @@ export interface GatewayOptions {
   readonly url?: string;
   /**
    * Read on every request and must return an immutable catalog. Undefined
-   * fetches the gateway's catalog when the client is created and refreshes
+   * fetches the gateway's catalog on the client's first use and refreshes
    * it every 10 seconds while the client is used; a failed refresh keeps the
    * last catalog fetched.
    */
@@ -591,6 +591,4 @@ export interface GatewayOptions {
    * fetch.
    */
   readonly fetch?: Fetch;
-  /** Aborts the catalog fetch the factory performs before it returns. */
-  readonly signal?: AbortSignal;
 }
