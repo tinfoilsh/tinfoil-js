@@ -103,18 +103,18 @@ describe("createClient on the live router", () => {
 /** Pins every model that `catalog` lists without a project to the repository that it names. */
 const pinsOf = (catalog: Catalog): Map<string, ModelPin> => new Map([...catalog].filter(([, entry]) => !entry.project).map(([model, entry]) => [model, { repo: entry.repo }]));
 
+// The clients select replicas from a catalog fetched once, which the gateway serves for clients that select replicas themselves.
 describe("GatewayHTTPClient on the live gateway", () => {
   it.skipIf(!RUN_INTEGRATION)(
     "reads the catalog and verifies a replica of a listed model through the gateway",
     async ({ skip }) => {
       const catalog = await fetchCatalog(GATEWAY_HOST);
-      if (catalog.size === 0) return skip("the gateway's catalog lists no model");
-      await using http = await GatewayHTTPClient.create({ modelPins: pinsOf(catalog) });
-      const models = await http.models();
-      expect(models).toEqual([...catalog.keys()].sort());
-      const verification = await http.ensureVerified(models[0]!);
+      const [model] = [...catalog.keys()].sort();
+      if (model === undefined) return skip("the gateway's catalog lists no model");
+      await using http = await GatewayHTTPClient.create({ modelPins: pinsOf(catalog), catalog: () => catalog });
+      const verification = await http.ensureVerified(model);
       expect(verification.verifiedFacts?.hpkePublicKey).toMatch(SHA256_HEX);
-      const entry = catalog.get(models[0]!)!;
+      const entry = catalog.get(model)!;
       expect(http.replicas().map((r) => r.reference)).toEqual([entry.project || entry.repo]);
     },
     180_000,
@@ -123,11 +123,12 @@ describe("GatewayHTTPClient on the live gateway", () => {
   it.skipIf(!RUN_INTEGRATION || apiKey === "")(
     "completes a chat through the gateway",
     async ({ skip }) => {
-      await using ai = await openAIOver(GatewayHTTPClient.create({ modelPins: pinsOf(await fetchCatalog(GATEWAY_HOST)) }), { apiKey });
+      const catalog = await fetchCatalog(GATEWAY_HOST);
+      await using ai = await openAIOver(GatewayHTTPClient.create({ modelPins: pinsOf(catalog), catalog: () => catalog }), { apiKey });
       // The catalog doesn't say what a model serves; the router's list does.
       await using router = await createClient({ apiKey });
       const chat = new Set(await liveChatModels(router));
-      const model = (await ai.httpClient.models()).find((listed) => chat.has(listed));
+      const model = [...catalog.keys()].sort().find((listed) => chat.has(listed));
       if (model === undefined) return skip("the gateway's catalog lists no chat model");
       await completeChat(ai, model);
       expect(ai.httpClient.replicas().length).toBeGreaterThan(0);
