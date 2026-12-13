@@ -1335,12 +1335,14 @@ describe("GatewayTransport", () => {
      * A transport without a catalog, over a gateway that picks replicas. The
      * gateway answers the nth request for a replica with the nth of
      * `answers`, and every later one with the last, with the replica's label
-     * as its document and `entry` as what to verify it against. A replica
-     * verifies unless it is in `broken`, for an hour of `now`, and its
-     * report carries its label as its code tag. `reroute` makes the gateway
-     * answer a sealed request with a 412 that names another replica.
+     * as its document and `entry`, which may depend on the answer's number,
+     * as what to verify it against. A replica verifies unless its label, or
+     * the project that it is verified against, is in `broken`, for an hour
+     * of `now`, and its report carries its label as its code tag. `reroute`
+     * makes the gateway answer a sealed request with a 412 that names
+     * another replica.
      */
-    async function picking(answers: string[], options: { modelPins?: Map<string, ModelPin>; entry?: Record<string, string> } = {}) {
+    async function picking(answers: string[], options: { modelPins?: Map<string, ModelPin>; entry?: Record<string, string> | ((answer: number) => Record<string, string>) } = {}) {
       const state = {
         answers,
         picks: [] as Pick[],
@@ -1368,7 +1370,7 @@ describe("GatewayTransport", () => {
           const label = new TextDecoder().decode(doc);
           state.verified.push({ label, pin });
           state.nonces.push(Buffer.from(nonce).toString("hex"));
-          if (state.broken.has(label)) throw new Error(`the document of ${label} fails verification`);
+          if (state.broken.has(label) || state.broken.has(pin.project ?? "")) throw new Error(`the document of ${label} fails verification`);
           return verifiedReport({
             cryptoMaterial: [
               { id: "tls", format: KEY_SPKI_FP_SHA256_V1_FORMAT, data: "ab".repeat(32) },
@@ -1408,14 +1410,16 @@ describe("GatewayTransport", () => {
           }
           const headers = new Headers(init?.headers);
           state.picks.push({ model: headers.get(MODEL_HEADER), authorization: headers.get("authorization"), prefix: headers.get(CACHE_PREFIX_HEADER), exclude: url.searchParams.get("exclude"), nonce: url.searchParams.get("nonce") });
-          const label = state.answers[Math.min(state.picks.length, state.answers.length) - 1]!;
+          const answer = state.picks.length;
+          const label = state.answers[Math.min(answer, state.answers.length) - 1]!;
           await state.held;
-          return new Response(label, { headers: { [SEAL_HEADER]: label, ...(options.entry ?? { [REPO_HEADER]: "tinfoilsh/test" }) } });
+          const entry = typeof options.entry === "function" ? options.entry(answer) : (options.entry ?? { [REPO_HEADER]: "tinfoilsh/test" });
+          return new Response(label, { headers: { [SEAL_HEADER]: label, ...entry } });
         },
       });
       /** Sends a request for the model with the credential and the cache prefix, and returns the label of the replica that answered it. */
-      const request = async (authorization: string, prefix: string, model = MODEL): Promise<string> => {
-        const headers = new Headers({ [MODEL_HEADER]: model });
+      const request = async (authorization: string, prefix: string): Promise<string> => {
+        const headers = new Headers({ [MODEL_HEADER]: MODEL });
         if (authorization !== "") headers.set("authorization", authorization);
         if (prefix !== "") headers.set(CACHE_PREFIX_HEADER, prefix);
         const res = await t.fetch("https://gateway.example/v1/files", { headers });
@@ -1585,6 +1589,25 @@ describe("GatewayTransport", () => {
       expect(p.picks).toHaveLength(2);
       expect(await p.request("Bearer one", "prefix")).toBe(SECOND);
       expect(p.picks).toHaveLength(2);
+    });
+
+    it("tries each of a caller's replicas, also two that the gateway named by one label", async () => {
+      // Two first requests of one caller at once, between which the gateway names another project for the model.
+      const p = await picking([FIRST], { modelPins: new Map(), entry: (answer) => ({ [PROJECT_HEADER]: `tinfoil-inference/${answer === 1 ? "one" : "two"}` }) });
+      let release = (): void => {};
+      p.held = new Promise<void>((resolve) => (release = resolve));
+      const both = [p.request("Bearer one", "prefix"), p.request("Bearer one", "prefix")];
+      for (let i = 0; i < 50 && p.picks.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      release();
+      expect(await Promise.all(both)).toEqual([FIRST, FIRST]);
+      expect(p.t.replicas().map((r) => [r.host, r.reference])).toEqual([[FIRST, "tinfoil-inference/one"], [FIRST, "tinfoil-inference/two"]]);
+      // The first of the two no longer verifies: the other is tried before the gateway is asked again.
+      p.broken.add("tinfoil-inference/one");
+      p.now += 2 * 3_600_000;
+      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      expect(p.picks).toHaveLength(2);
+      const [one, two] = p.t.replicas();
+      expect([one!.current, tagOf(two!.current)]).toEqual([undefined, FIRST]);
     });
 
     it("moves on, on a reverify, from a replica that loses its verification", async () => {

@@ -266,14 +266,15 @@ export class GatewayTransport {
       throw failure;
     }
     const known = this.#routes.of(caller);
-    const labels = known.map((replica) => replica.host);
-    for (const label of await rank(labels, prefix, first)) {
-      const replica = known[labels.indexOf(label)]!;
-      try {
-        return { replica, rt: await this.#verified(replica, signal) };
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        this.#routes.forget(caller, replica);
+    // Two answers can name one label for different references, so a label can stand for more than one replica.
+    for (const label of await rank([...new Set(known.map((replica) => replica.host))], prefix, first)) {
+      for (const replica of known.filter((r) => r.host === label)) {
+        try {
+          return { replica, rt: await this.#verified(replica, signal) };
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          this.#routes.forget(caller, replica);
+        }
       }
     }
     return this.#picked(caller, prefix, signal);
