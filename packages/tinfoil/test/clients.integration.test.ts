@@ -115,7 +115,8 @@ describe("GatewayHTTPClient on the live gateway", () => {
       const verification = await http.ensureVerified(model);
       expect(verification.verifiedFacts?.hpkePublicKey).toMatch(SHA256_HEX);
       const entry = catalog.get(model)!;
-      expect(http.replicas().map((r) => r.reference)).toEqual([entry.project || entry.repo]);
+      // A replica that failed before the one that verified has an entry too, under the same reference.
+      expect([...new Set(http.replicas().map((r) => r.reference))]).toEqual([entry.project || entry.repo]);
     },
     180_000,
   );

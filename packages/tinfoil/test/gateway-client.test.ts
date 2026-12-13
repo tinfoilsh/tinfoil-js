@@ -141,9 +141,11 @@ describe("GatewayHTTPClient.create", () => {
     });
     const cut = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { ...unreachable, verifier: verifier(gateway.publicKeyHex) });
     await expect(cut.ensureVerified("test-model")).rejects.toBeInstanceOf(NetworkError);
-    const s = seams();
+    // Every fetch that a client can make is recorded: for attestation, and with a request.
+    const sent: string[] = [];
+    const s = seams({ ehbp: { fetch: toLocal(sent) } });
     const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { ...s, verifier: verifier(gateway.publicKeyHex) });
-    expect(s.calls).toEqual([]);
+    expect([...s.calls, ...sent]).toEqual([]);
     expect(Object.keys(client)).toEqual(["fetch", "baseURL"]);
     expect(() => ((client as { baseURL: string }).baseURL = "https://evil.example/")).toThrow(TypeError);
     expect(client.baseURL).toBe(GATEWAY_URL);
@@ -155,11 +157,11 @@ describe("GatewayHTTPClient.create", () => {
       expect(unpinned.replicas()).toEqual([]);
     }
     // With a catalog, the client is built without network I/O as well, and never asks the gateway for a replica.
-    const counted = seams();
+    const counted = seams({ ehbp: { fetch: toLocal(sent) } });
     const supplied = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL, catalog: () => new Map() as Catalog }, { ...counted, verifier: verifier(gateway.publicKeyHex) });
-    expect(counted.calls).toEqual([]);
+    expect([...counted.calls, ...sent]).toEqual([]);
     await expect(supplied.ensureVerified("test-model")).rejects.toBeInstanceOf(ConfigurationError);
-    expect(counted.calls).toEqual([]);
+    expect([...counted.calls, ...sent]).toEqual([]);
     const bare = await createGatewayHTTPClient({ modelPins: PINS, url: "https://gateway.example" }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });
     expect(bare.baseURL).toBe(GATEWAY_URL);
     const padded = await createGatewayHTTPClient({ modelPins: PINS, url: "  https://gateway.example  " }, { ...seams(), verifier: verifier(gateway.publicKeyHex) });
