@@ -58,7 +58,8 @@ export function allowedOrigins(enclave: string, baseURL: string): Set<string> {
  * through it, and the EHBP and TLS modes (`ehbp.ts`, `tls.ts`) hand a
  * redirect back rather than following it, so no API request goes out to an
  * origin the guard never saw. The client's own fetches of attestation
- * documents and catalogs take another path, not this one.
+ * documents, a gateway's replica attestation included, take another path,
+ * not this one.
  */
 export function withOriginRestriction(next: Fetch, enclave: string, baseURL: string): Fetch {
   const origins = allowedOrigins(enclave, baseURL);

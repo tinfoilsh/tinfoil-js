@@ -82,6 +82,17 @@ Unchanged: the router client's `userCacheSecret` and the per-request `user_cache
 | a gateway model pinned with `{ repo }`, whose replicas also satisfied the pin through a config registry project of the same name | the replicas are verified against the pinned repository only, so that a replica that attests through a config registry project fails with an `AttestationError` before the request body is sent, and the client moves on to the model's other replicas. Models without a pin are unchanged |
 | a gateway `ModelPin` that named only a `tinfoilsh/` GitHub repository | `{ project: "tinfoil-inference/<name>[@revision][@sha256:digest]" }`, whose replicas are verified against the complete reference, revision and digest included. A pin names exactly one of `project` and `repo`, and a pin that names both or neither, or a project outside `tinfoil-inference/`, is a `ConfigurationError` before any network I/O. A catalog entry that names another project for a project-pinned model is an `AttestationError` before evidence is fetched, and an entry that is missing or that names no usable `tinfoil-inference/` project is a `ConfigurationError` that contacts no replica. `repo` still works and is deprecated, as the next section says |
 
+## From 2.1.0
+
+The gateway client is experimental, and these changes to it come without a major version:
+
+| 2.1.0 | After 2.1.0 |
+|---|---|
+| `GatewayHTTPClient.create` fetched the gateway's catalog before it returned and refreshed it while the client was used, and the client picked each request's replica among the catalog's hosts. Its `signal` option aborted the first fetch | `create` does no network I/O and has no `signal` option. The gateway picks a caller's first replica: on the first request for a model under an `Authorization` header, the client asks the gateway for one at `replica-attestation` under its `url`, verifies it from the attestation document in the answer, under its own pins and policy, and then keeps the replicas that the gateway names. An unreachable gateway, or a model that it doesn't serve, fails the model's first request rather than `create`. To keep picking among a catalog's hosts, pass one, as in `catalog: () => catalog` with `const catalog = await fetchCatalog(host)` |
+| `GatewayHTTPClient.models()` | removed: the client keeps no model list. Its `fetch` sends a `GET` whose path ends with `/models` to the gateway as it is, which it refused before as a request that names no model, so `new OpenAIClient(gateway).models.list()` returns the gateway's list. The list is not attested, and whether it lists a model changes nothing in what the client serves |
+| a gateway request for a model that the catalog names no usable project or repository for, or another one than its pin: an error before any replica was contacted | the same errors, a `ConfigurationError` or an `AttestationError`, once the gateway has answered with a replica, before the replica's document is verified or anything is sealed to it. With the `catalog` option they still come before any evidence is fetched |
+| the cache prefix that keeps a conversation on one replica, derived from the first message of every prompt | derived from what Tinfoil's router keys a request on: `prompt_cache_key`, and the tools, the system message and the first user message within 1024 bytes. A request has a prefix only with a non-empty `prompt_cache_key` or a prompt of at least 4096 bytes; any other goes to any of the caller's replicas |
+
 ## Deprecated in 2.x
 
 | Deprecated | Use instead |

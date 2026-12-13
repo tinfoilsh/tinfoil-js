@@ -240,7 +240,7 @@ export type OnVerificationAttempt = (host: string, attempt: VerificationAttempt)
 export interface CallOptions {
   /**
    * Stops the call waiting and rejects it with the signal's reason. A
-   * verification or catalog fetch other callers share keeps running.
+   * verification that other callers share keeps running.
    */
   readonly signal?: AbortSignal;
 }
@@ -525,7 +525,7 @@ export interface ReplicaVerification {
   readonly models: readonly string[];
   /** The repository or project that the replica is verified against. */
   readonly reference: string;
-  /** The model that the replica serves: a pinned one, or one served from its catalog project. */
+  /** The model that the replica serves: a pinned one, or one served from the project that the gateway, or the catalog, names for it. */
   readonly pinnedModel: string;
   /**
    * The report of the replica's verification that requests are bound to now:
