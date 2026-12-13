@@ -67,13 +67,13 @@ function verifier(hpke: string): Verifier {
   } as unknown as Verifier;
 }
 
-/** A fetch that sends requests addressed to the gateway's name to the local server standing in for it. */
-function toLocal(calls?: string[]): Fetch {
+/** A fetch that sends requests addressed to the gateway's name to `server`, the local server standing in for it. */
+function toLocal(calls?: string[], server: EhbpServer = gateway): Fetch {
   return (input, init) => {
     const request = new Request(input, init);
     calls?.push(request.url);
     const url = new URL(request.url);
-    const local = new URL(gateway.origin);
+    const local = new URL(server.origin);
     url.protocol = local.protocol;
     url.host = local.host;
     return fetch(new Request(url, request));
@@ -485,6 +485,74 @@ describe("GatewayHTTPClient asked for the model list", () => {
       expect(net.sent.slice(sent).map((request) => [request.url, request.redirect]), location).toEqual([[target, "manual"]]);
       await expect(client.fetch(res.headers.get("location")!, { headers: { authorization: "Bearer k" } }), location).rejects.toThrow(/refusing to send request/);
       expect(net.sent).toHaveLength(sent + 1);
+    }
+  });
+});
+
+describe("a seal redirect that arrives while the body is still being sent", () => {
+  const PIECES = 10;
+  const PIECE_BYTES = 16 << 10;
+  const PIECE_GAP_MS = 50;
+
+  /** A body that each reading hands over piece by piece, with a gap between pieces, counting the pieces that the reading has handed over. */
+  class SlowBlob extends Blob {
+    readonly readings: { handed: number }[] = [];
+    /** How many pieces the first reading had handed over when the second one began. */
+    handedBeforeTheSecondReading: number | undefined;
+
+    constructor() {
+      super([new Uint8Array(PIECES * PIECE_BYTES)]);
+    }
+
+    override stream(): ReturnType<Blob["stream"]> {
+      if (this.readings.length === 1) this.handedBeforeTheSecondReading = this.readings[0]!.handed;
+      const reading = { handed: 0 };
+      this.readings.push(reading);
+      return new ReadableStream({
+        async pull(controller) {
+          if (reading.handed === PIECES) return controller.close();
+          if (reading.handed > 0) await new Promise((resolve) => setTimeout(resolve, PIECE_GAP_MS));
+          reading.handed++;
+          controller.enqueue(new Uint8Array(PIECE_BYTES));
+        },
+      });
+    }
+  }
+
+  // A gateway answers a seal mismatch from the request's headers and gives the connection up, so the 412 reaches
+  // the client while it still sends the body.
+  it("is followed as one that arrives after the body: the body is given up, and sent whole to the replica that the gateway named", async () => {
+    const sealedTo: string[] = [];
+    const expectations: (string | undefined)[] = [];
+    const early = await startEhbpServer(
+      (seen) => (seen.path.startsWith("/replica-attestation?") ? pickReplica(seen) : { headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([1]) }),
+      undefined,
+      (headers) => {
+        const seal = headers["x-tinfoil-seal"];
+        if (typeof seal !== "string") return undefined;
+        sealedTo.push(seal);
+        expectations.push(headers.expect);
+        return sealedTo.length === 1 ? { status: 412, headers: { "x-tinfoil-seal": "replica-b.example" } } : undefined;
+      },
+    );
+    try {
+      const calls: string[] = [];
+      const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { documentFetch: toLocal(calls, early), sleep: async () => {}, ehbp: { fetch: toLocal(undefined, early) }, verifier: verifier(early.publicKeyHex) });
+      const body = new SlowBlob();
+      const res = await client.fetch(`${API_URL}audio/transcriptions`, { method: "POST", body, headers: { "content-type": "application/octet-stream", "x-tinfoil-model": "test-model" } });
+      expect(res.status).toBe(200);
+      expect(sealedTo).toEqual(["replica-a.example", "replica-b.example"]);
+      // The replica that the gateway named was verified through the relay, and receives the whole body.
+      expect(relayedIn(calls).map((call) => new URL(call).searchParams.get("enclave"))).toEqual(["replica-b.example"]);
+      const received = early.seen[early.seen.length - 1]!;
+      expect([received.sealed, received.body.length]).toEqual([true, PIECES * PIECE_BYTES]);
+      // The first body is given up when the redirect arrives, not sent to its end.
+      expect(body.readings).toHaveLength(2);
+      expect(body.handedBeforeTheSecondReading).toBeLessThan(PIECES);
+      // The client asks for no leave to send a body.
+      expect(expectations).toEqual([undefined, undefined]);
+    } finally {
+      await early.close();
     }
   });
 });
