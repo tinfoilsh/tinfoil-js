@@ -38,6 +38,9 @@ function pickReplica(seen: Seen): Reply {
   return { headers: { "content-type": "application/octet-stream", "x-tinfoil-seal": label, "x-tinfoil-repo": entry.repo }, body: new Uint8Array([1]) };
 }
 
+/** The model list that the local gateway answers with. */
+const MODEL_LIST = { object: "list", data: Object.keys(CATALOG).map((id) => ({ id, object: "model", created: 0, owned_by: "tinfoil" })) };
+
 /** The requests for a replica among `calls`. */
 const picksIn = (calls: readonly string[]): string[] => calls.filter((call) => call.includes("/replica-attestation?"));
 /** The attestation fetches that the gateway relayed among `calls`. */
@@ -92,6 +95,12 @@ beforeAll(async () => {
     const path = seen.path.replace(/^\/mount(?=\/)/, "");
     if (path === "/catalog") return { headers: { "content-type": "application/json" }, body: JSON.stringify(CATALOG) };
     if (path.startsWith("/replica-attestation?")) return pickReplica(seen);
+    if (seen.method === "GET" && path.split("?")[0] === "/v1/models") {
+      // The local gateway redirects a request for its model list where the request says.
+      const location = new URL(seen.path, GATEWAY_URL).searchParams.get("redirect");
+      if (location !== null) return { status: 302, headers: { location } };
+      return { headers: { "content-type": "application/json" }, body: JSON.stringify(MODEL_LIST) };
+    }
     if (path.startsWith("/.well-known/tinfoil-attestation")) return { headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([1]) };
     if (path === "/v1/chat/completions" && seen.headers["x-raw"] === undefined) {
       return { headers: { "content-type": "application/json" }, body: JSON.stringify(completion(seen.sealed ? "sealed" : "plain")) };
@@ -264,7 +273,8 @@ describe("GatewayHTTPClient", () => {
     expect(relayedIn(s.calls)).toHaveLength(relayed);
     expect(sealed()).toBe(before);
     expect(client.replicas().every((r) => r.pinnedModel === "test-model")).toBe(true);
-    await expect(client.fetch(`${API_URL}models`)).rejects.toThrow(/model "" is not served by the gateway/);
+    // A request that names no model, other than the one for the model list, has no replica to go to.
+    await expect(client.fetch(`${API_URL}files`)).rejects.toThrow(/model "" is not served by the gateway/);
     const swapped = await createGatewayHTTPClient(
       { url: GATEWAY_URL, modelPins: new Map([["other", { repo: "tinfoilsh/pinned-elsewhere" }]]) },
       { ...seams(), verifier: verifier(gateway.publicKeyHex) });
@@ -417,6 +427,65 @@ describe("GatewayHTTPClient with a network fetch", () => {
     expect(sealed.headers.get("authorization")).toBe("Bearer k");
     expect(sealed.body).not.toContain("messages");
     expect(gateway.seen[gateway.seen.length - 1]!.sealed).toBe(true);
+  });
+});
+
+describe("GatewayHTTPClient asked for the model list", () => {
+  /** A network fetch that records each request as the client hands it over, redirect mode included, and sends it to the local gateway. */
+  function network(): { fetch: Fetch; sent: Request[] } {
+    const sent: Request[] = [];
+    const local = toLocal();
+    return {
+      sent,
+      fetch: (input, init) => {
+        const request = new Request(input, init);
+        sent.push(request);
+        return local(request);
+      },
+    };
+  }
+
+  it("sends the request to the gateway as it is, without asking for a replica or verifying one", async () => {
+    const s = seams();
+    const net = network();
+    const client = await createGatewayHTTPClient({ url: GATEWAY_URL, fetch: net.fetch }, { ...s, ehbp: undefined, verifier: verifier(gateway.publicKeyHex) });
+    const res = await client.fetch(`${API_URL}models`, { headers: { authorization: "Bearer k" } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(MODEL_LIST);
+    expect(net.sent.map((request) => [request.method, request.url, request.headers.get("authorization")])).toEqual([["GET", `${API_URL}models`, "Bearer k"]]);
+    for (const header of ["x-tinfoil-seal", "x-tinfoil-model", "x-tinfoil-cache-prefix", "x-tinfoil-enclave-url"]) expect(net.sent[0]!.headers.has(header), header).toBe(false);
+    expect(gateway.seen[gateway.seen.length - 1]).toMatchObject({ path: "/v1/models", sealed: false });
+    // An OpenAI client lists the gateway's models through the same request, under its API path.
+    const ai = new OpenAIClient(client, { apiKey: "k" });
+    const listed: string[] = [];
+    for await (const model of ai.models.list()) listed.push(model.id);
+    expect(listed).toEqual(Object.keys(CATALOG));
+    expect(s.calls).toEqual([]);
+    expect(client.replicas()).toEqual([]);
+    // The list doesn't decide what the client serves: a listed model without a pin is still refused.
+    await expect(client.ensureVerified("test-model")).rejects.toThrow(/model "test-model" is not pinned/);
+  });
+
+  it("keeps the request, which nothing seals, on the gateway's origin", async () => {
+    const net = network();
+    const client = await createGatewayHTTPClient({ url: GATEWAY_URL, fetch: net.fetch }, { ...seams(), ehbp: undefined, verifier: verifier(gateway.publicKeyHex) });
+    // A request to another origin, or over plain HTTP, is refused before it is sent.
+    for (const elsewhere of ["https://elsewhere.example/v1/models", "http://gateway.example/v1/models", "https://gateway.example:8443/v1/models"]) {
+      const refused = client.fetch(elsewhere, { headers: { authorization: "Bearer k" } });
+      await expect(refused, elsewhere).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(refused, elsewhere).rejects.toThrow(/refusing to send request/);
+    }
+    expect(net.sent).toEqual([]);
+    // A redirect off the gateway is handed back, not followed, so the credential goes nowhere else; following it by hand is refused.
+    for (const location of ["https://elsewhere.example/v1/models", "http://gateway.example/v1/models"]) {
+      const target = `${API_URL}models?redirect=${encodeURIComponent(location)}`;
+      const sent = net.sent.length;
+      const res = await client.fetch(target, { headers: { authorization: "Bearer k" } });
+      expect([res.status, res.headers.get("location")], location).toEqual([302, location]);
+      expect(net.sent.slice(sent).map((request) => [request.url, request.redirect]), location).toEqual([[target, "manual"]]);
+      await expect(client.fetch(res.headers.get("location")!, { headers: { authorization: "Bearer k" } }), location).rejects.toThrow(/refusing to send request/);
+      expect(net.sent).toHaveLength(sent + 1);
+    }
   });
 });
 

@@ -860,6 +860,29 @@ describe("GatewayTransport", () => {
     expect(gw.seen).toHaveLength(0);
   });
 
+  it("sends a request for the model list to the gateway without reading the catalog or touching a replica", async () => {
+    let catalogReads = 0;
+    const listed: string[] = [];
+    const t = transport({
+      policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())),
+      gatewayFetch: async (input, init) => {
+        listed.push(new Request(input, init).url);
+        return new Response('{"object":"list","data":[]}', { headers: { "content-type": "application/json" } });
+      },
+      documentFetch: async () => {
+        throw new Error("a request for the model list fetched an attestation");
+      },
+      catalog: () => {
+        catalogReads++;
+        return catalogOf({ [MODEL]: { repo: "tinfoilsh/test", hosts: HOSTS } });
+      },
+    });
+    expect(await (await t.fetch("https://gateway.example/v1/models")).json()).toEqual({ object: "list", data: [] });
+    expect(listed).toEqual(["https://gateway.example/v1/models"]);
+    expect(catalogReads).toBe(0);
+    expect(t.replicas()).toEqual([]);
+  });
+
   it("refuses an upgrade before reading the catalog or touching a replica", async () => {
     let catalogReads = 0;
     const t = transport({
@@ -1331,6 +1354,8 @@ describe("GatewayTransport", () => {
         reroute: (_seal: string): string | undefined => undefined,
         /** What the gateway waits for before it answers a request for a replica. */
         held: Promise.resolve(),
+        /** The requests for the model list that the gateway answered itself. */
+        listed: [] as Request[],
       };
       const tagged = {
         checkPinVerifiability: () => {},
@@ -1359,8 +1384,13 @@ describe("GatewayTransport", () => {
         clock: () => new Date(state.now),
         ehbp: {
           fetch: async (input, init) => {
-            state.urls.push(input instanceof Request ? input.url : String(input));
-            return g.fetch(input, init);
+            const request = new Request(input, init);
+            state.urls.push(request.url);
+            if (request.method === "GET" && new URL(request.url).pathname.endsWith("/models")) {
+              state.listed.push(request);
+              return new Response(MODEL_LIST, { headers: { "content-type": "application/json", "x-request-id": "from-the-gateway" } });
+            }
+            return g.fetch(request);
           },
         },
         documentFetch: async (input, init) => {
@@ -1391,6 +1421,45 @@ describe("GatewayTransport", () => {
     }
 
     const tagOf = (r: VerificationReport | undefined): string | undefined => (r?.verifiedFacts as { codeTag?: string } | undefined)?.codeTag;
+    const MODEL_LIST = '{"object":"list","data":[{"id":"listed-model","object":"model"}]}';
+
+    it("sends a request for the model list to the gateway as it is, and any other request to a replica", async () => {
+      const p = await picking([FIRST]);
+      for (const target of ["https://gateway.example/v1/models", "https://gateway.example/mount/openai/v1/models?limit=2"]) {
+        for (const authorization of ["Bearer one", undefined]) {
+          const res = await p.t.fetch(target, { headers: authorization === undefined ? {} : { authorization } });
+          // The gateway's response is returned unchanged.
+          expect([res.status, res.headers.get("x-request-id"), await res.text()]).toEqual([200, "from-the-gateway", MODEL_LIST]);
+          const sent = p.listed[p.listed.length - 1]!;
+          expect(sent.url).toBe(target);
+          expect(sent.headers.get("authorization")).toBe(authorization ?? null);
+          // Nothing is sealed, so no replica is named, and nothing routes the request.
+          for (const header of [SEAL_HEADER, MODEL_HEADER, CACHE_PREFIX_HEADER, "x-tinfoil-enclave-url", "ehbp-encapsulated-key"]) expect(sent.headers.has(header), header).toBe(false);
+        }
+      }
+      expect(p.listed).toHaveLength(4);
+      // The gateway is asked for no replica, and nothing is verified: the list changes nothing in what the client serves.
+      expect(p.picks).toEqual([]);
+      expect(p.verified).toEqual([]);
+      expect(p.t.replicas()).toEqual([]);
+
+      const others: [string, string][] = [
+        ["GET", "https://gateway.example/v1/models/some-model"],
+        ["GET", "https://gateway.example/v1/modelsets"],
+        ["POST", "https://gateway.example/v1/models"],
+        ["HEAD", "https://gateway.example/v1/models"],
+      ];
+      for (const [method, target] of others) {
+        const res = await p.t.fetch(target, { method, headers: { [MODEL_HEADER]: MODEL } });
+        expect(res.status, `${method} ${target}`).toBe(200);
+      }
+      expect(p.listed).toHaveLength(4);
+      expect(p.g.seen.map((seen) => seen.seal)).toEqual([FIRST, FIRST, FIRST, FIRST]);
+
+      p.t.close();
+      await expect(p.t.fetch("https://gateway.example/v1/models")).rejects.toThrow(/client is closed/);
+      expect(p.listed).toHaveLength(4);
+    });
 
     it("asks the gateway for a caller's first replica, verifies it from the answer's document, and seals to it", async () => {
       const p = await picking([FIRST]);

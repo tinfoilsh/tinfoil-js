@@ -8,7 +8,8 @@
  * catalog the transport picks among the hosts that it lists. Cache prefixes
  * keep a conversation on the same replica across requests, and a gateway
  * that routes a request elsewhere answers 412 naming the replica it chose,
- * which the request follows after verifying it.
+ * which the request follows after verifying it. A request for the model
+ * list is the one request that involves no replica: the gateway answers it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -18,16 +19,18 @@ import type { Catalog, Fetch, OnVerificationAttempt, ReplicaVerification, Verifi
 import { closedError } from "../dispose.js";
 import { Enclave, type EnclaveConfig } from "../enclave.js";
 import { AUTHORIZATION_HEADER } from "../fetch.js";
-import { checkEHBP, ehbpMode, type EHBPOptions } from "../transport/ehbp.js";
+import { checkEHBP, ehbpMode, unsealedFetch, type EHBPOptions } from "../transport/ehbp.js";
 import { withEnclaveURL } from "../transport/header.js";
 import { withReplay } from "../transport/replay.js";
-import { isKeyRejection, KeyedTransport, optionsOf, shapeOf } from "../transport/transport.js";
+import { isKeyRejection, KeyedTransport, optionsOf, shapeOf, type RequestShape } from "../transport/transport.js";
 import { GatewayPolicy, replicaKey, replicaPin, type Replica } from "./policy.js";
 import { CACHE_PREFIX_HEADER, MODEL_HEADER, prepare } from "./prepare.js";
 import { fetchReplica, MAX_PICK_ATTEMPTS, Routes, SEAL_HEADER, type Caller } from "./routed.js";
 
 export const MAX_SEAL_REDIRECTS = 3;
 export const MAX_REROUTED = 1024;
+/** What the path of a request for the model list ends with. */
+const MODELS_PATH = "/models";
 
 /** @experimental The gateway route is new; this API may change without a major version. */
 export interface GatewayTransportConfig {
@@ -202,6 +205,7 @@ export class GatewayTransport {
     // refuses a request before the catalog is read or a replica verified.
     checkEHBP(shape);
     if (this.#closed) throw closedError();
+    if (listsModels(shape)) return unsealedFetch(this.#config.ehbp ?? {}, input, init);
     const request = input instanceof Request ? input : undefined;
     // A Request carries a signal of its own; the init's takes precedence, as fetch has it.
     const signal = init?.signal ?? request?.signal;
@@ -362,6 +366,17 @@ export class GatewayTransport {
     if (this.#rerouted.size >= MAX_REROUTED) this.#rerouted = new Map();
     this.#rerouted.set(prefix, host);
   }
+}
+
+/**
+ * Whether a request asks for the model list. Such a request names no model
+ * to pick a replica of and has no body to seal: the gateway answers it
+ * itself, as a router answers it on the router route, and it is sent as it
+ * is. The list is not attested, and what it lists changes nothing in how a
+ * request for a model is resolved.
+ */
+function listsModels(request: RequestShape): boolean {
+  return request.method === "GET" && request.url.pathname.endsWith(MODELS_PATH);
 }
 
 /**
