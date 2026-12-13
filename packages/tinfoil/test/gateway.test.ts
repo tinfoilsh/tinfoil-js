@@ -183,6 +183,7 @@ describe("GatewayPolicy", () => {
       repository: { repo: "tinfoilsh/repository", hosts },
       elsewhere: { repo: "", project: "tinfoilsh/elsewhere", hosts },
       revision: { repo: "", project: "tinfoil-inference/revision@v1", hosts },
+      nohosts: { repo: "", project: "tinfoil-inference/nohosts", hosts: [] },
     });
     const resolved = policy.resolve("project", catalog);
     expect(resolved).toEqual({ hosts, replica: { ref: "tinfoil-inference/project", model: "project" } });
@@ -193,7 +194,7 @@ describe("GatewayPolicy", () => {
     // A pin names its repository only, never a registry project of the same name.
     expect(replicaPin(byPin)).toEqual({ repo: "tinfoilsh/pinned" });
     expect(policy.verifierFor(byPin)).toBe(pinned);
-    for (const model of ["repository", "elsewhere", "revision", "missing"]) {
+    for (const model of ["repository", "elsewhere", "revision", "nohosts", "missing"]) {
       expect(() => policy.resolve(model, catalog), model).toThrow(ConfigurationError);
     }
   });
@@ -1348,20 +1349,25 @@ describe("GatewayTransport", () => {
         /** Every URL that the transport fetched, for attestation or with a request. */
         urls: [] as string[],
         broken: new Set<string>(),
-        /** How many documents of each replica were verified, and the pin of each. */
+        /** Each document that was verified, by its replica's label, with the pin that it was verified against. */
         verified: [] as { label: string; pin: Pin }[],
+        /** The nonce that each of those documents was verified for, in hex. */
+        nonces: [] as string[],
         now: Date.now(),
         reroute: (_seal: string): string | undefined => undefined,
         /** What the gateway waits for before it answers a request for a replica. */
         held: Promise.resolve(),
         /** The requests for the model list that the gateway answered itself. */
         listed: [] as Request[],
+        /** What the gateway answers a request sealed to `seal` with, instead of forwarding it. */
+        refuse: (_seal: string): Response | undefined => undefined,
       };
       const tagged = {
         checkPinVerifiability: () => {},
-        verifyV3At: async (doc: Uint8Array, _nonce: Uint8Array, pin: Pin) => {
+        verifyV3At: async (doc: Uint8Array, nonce: Uint8Array, pin: Pin) => {
           const label = new TextDecoder().decode(doc);
           state.verified.push({ label, pin });
+          state.nonces.push(Buffer.from(nonce).toString("hex"));
           if (state.broken.has(label)) throw new Error(`the document of ${label} fails verification`);
           return verifiedReport({
             cryptoMaterial: [
@@ -1390,7 +1396,7 @@ describe("GatewayTransport", () => {
               state.listed.push(request);
               return new Response(MODEL_LIST, { headers: { "content-type": "application/json", "x-request-id": "from-the-gateway" } });
             }
-            return g.fetch(request);
+            return state.refuse(request.headers.get(SEAL_HEADER) ?? "") ?? g.fetch(request);
           },
         },
         documentFetch: async (input, init) => {
@@ -1466,8 +1472,9 @@ describe("GatewayTransport", () => {
       expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
       // The gateway is asked with what it routes a request by.
       expect(p.picks).toEqual([{ model: MODEL, authorization: "Bearer one", prefix: "prefix", exclude: null, nonce: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
-      // The replica is verified from the document that came with its label, under the policy resolved from what the answer names.
+      // The replica is verified from the document that came with its label, for the nonce that the gateway was asked with, under the policy resolved from what the answer names.
       expect(p.verified).toEqual([{ label: FIRST, pin: { repo: "tinfoilsh/test", project: "" } }]);
+      expect(p.nonces).toEqual([p.picks[0]!.nonce]);
       expect(p.relayed).toEqual([]);
       expect(p.g.seen).toEqual([{ seal: FIRST, enclave: `https://${FIRST}`, model: MODEL, prefix: "prefix" }]);
 
@@ -1514,6 +1521,23 @@ describe("GatewayTransport", () => {
       // Replicas learnt from the gateway's answers need no new request for one, and no new verification.
       expect(p.picks).toHaveLength(1);
       expect(p.verified).toHaveLength(2);
+    });
+
+    it("passes through a 412 that names no other replica, and a 422 that names one, without verifying anything", async () => {
+      const answers: [string, number, (seal: string) => Record<string, string>][] = [
+        ["a bare 412", 412, () => ({})],
+        ["a 412 that names the replica that the request was sealed to", 412, (seal) => ({ [SEAL_HEADER]: seal })],
+        ["a 422 that names another replica", 422, () => ({ [SEAL_HEADER]: SECOND })],
+      ];
+      for (const [what, status, headers] of answers) {
+        const p = await picking([FIRST]);
+        p.refuse = (seal) => new Response("refused", { status, headers: headers(seal) });
+        const res = await p.t.fetch("https://gateway.example/v1/files", { headers: { [MODEL_HEADER]: MODEL } });
+        expect([res.status, await res.text()], what).toEqual([status, "refused"]);
+        expect(p.verified.map((v) => v.label), what).toEqual([FIRST]);
+        expect(p.relayed, what).toEqual([]);
+        expect(p.picks, what).toHaveLength(1);
+      }
     });
 
     it("fails a request that the gateway moves to a replica that doesn't verify, and sends nothing to it", async () => {
