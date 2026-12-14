@@ -164,8 +164,11 @@ export class GatewayHTTPClient {
   }
 
   /**
-   * One entry for each replica that the client has tried to verify, failed
-   * replicas included, without network I/O, sorted by host. An entry's
+   * One entry for each replica that the client has tried to verify and
+   * still keeps, failed replicas included, without network I/O, sorted by
+   * host. The client keeps at most 256 replicas, and gives up the one that
+   * it used least recently, which it verifies again when a later request
+   * needs it. An entry's
    * `current` follows the rule of {@link EnclaveHTTPClient.currentVerification}
    * for its replica: the report of the replica's verification while it is
    * fresh and has not been discarded, and undefined otherwise. Its
