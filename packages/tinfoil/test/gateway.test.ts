@@ -1711,20 +1711,21 @@ describe("GatewayTransport", () => {
       expect(kept()).toHaveLength(MAX_REPLICAS);
       // The first replica is used again, so the second is now the one used least recently.
       await p.t.ensureVerified(model(0));
-      const [picks, verified] = [p.picks.length, p.verified.length];
-      expect([picks, verified]).toEqual([MAX_REPLICAS + 1, MAX_REPLICAS]);
+      expect([p.picks.length, p.verified.length]).toEqual([MAX_REPLICAS + 1, MAX_REPLICAS]);
 
+      // One replica more than the bound: the second is given up for it.
       await p.t.ensureVerified(model(MAX_REPLICAS));
       expect(kept()).toHaveLength(MAX_REPLICAS);
       expect([kept().includes(model(0)), kept().includes(model(1)), kept().includes(model(MAX_REPLICAS))]).toEqual([true, false, true]);
+      const [picks, verified] = [p.picks.length, p.verified.length];
       // A replica that is kept needs nothing more.
       await p.t.ensureVerified(model(0));
-      expect([p.picks.length, p.verified.length]).toEqual([picks + 1, verified + 1]);
+      expect([p.picks.length, p.verified.length]).toEqual([picks, verified]);
       // The one given up is gone from both of its callers: each asks the gateway again, and it is verified again, once.
       await p.t.ensureVerified(model(1));
-      expect([p.picks.length, p.verified.length]).toEqual([picks + 2, verified + 2]);
+      expect([p.picks.length, p.verified.length]).toEqual([picks + 1, verified + 1]);
       await asCaller(1);
-      expect([p.picks.length, p.verified.length]).toEqual([picks + 3, verified + 2]);
+      expect([p.picks.length, p.verified.length]).toEqual([picks + 2, verified + 1]);
       expect(kept()).toHaveLength(MAX_REPLICAS);
     });
 
