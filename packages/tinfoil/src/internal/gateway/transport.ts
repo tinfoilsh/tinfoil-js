@@ -369,14 +369,18 @@ export class GatewayTransport {
 }
 
 /**
- * Whether a request asks for the model list. Such a request names no model
- * to pick a replica of and has no body to seal: the gateway answers it
- * itself, as a router answers it on the router route, and it is sent as it
- * is. The list is not attested, and what it lists changes nothing in how a
- * request for a model is resolved.
+ * Whether a request asks for the model list: a `GET` without a body whose
+ * path ends with `/models`. Such a request names no model to pick a replica
+ * of and has nothing to seal: the gateway answers it itself, as a router
+ * answers it on the router route, and it is sent as it is. A request that is
+ * handed a body is never one, whatever its method and path, so that no body
+ * is sent unsealed. The list is not attested, and what it lists changes
+ * nothing in how a request for a model is resolved.
+ *
+ * @experimental The gateway route is new; this API may change without a major version.
  */
-function listsModels(request: RequestShape): boolean {
-  return request.method === "GET" && request.url.pathname.endsWith(MODELS_PATH);
+export function listsModels(request: RequestShape): boolean {
+  return request.method === "GET" && !request.hasBody && request.url.pathname.endsWith(MODELS_PATH);
 }
 
 /**

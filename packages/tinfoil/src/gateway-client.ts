@@ -2,10 +2,10 @@
  * An HTTP client for Tinfoil inference through the gateway. Each request is
  * sealed to a verified replica of the model it names, as with the `"ehbp"`
  * transport: the gateway sees the method, URL and headers, and protocol
- * upgrades are refused. A request for the model list, a `GET` whose path
- * ends with `/models`, is the exception: it names no model, so it is sent
- * to the gateway as it is and the gateway answers it. That list is not
- * attested, and the client doesn't rely on it.
+ * upgrades are refused. A request for the model list, a `GET` without a
+ * body whose path ends with `/models`, is the exception: it names no model,
+ * so it is sent to the gateway as it is and the gateway answers it. That
+ * list is not attested, and the client doesn't rely on it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */

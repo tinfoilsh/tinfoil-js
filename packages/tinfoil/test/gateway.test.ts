@@ -17,7 +17,7 @@ import { objectMembers } from "../src/internal/cachesecret.js";
 import { MIN_PREFIX_PROMPT_BYTES, prefixInput, PREFIX_WINDOW_BYTES } from "../src/internal/gateway/cache-prefix.js";
 import { bearerCredential, CACHE_PREFIX_HEADER, MAX_BODY_BYTES, MODEL_HEADER, multipartModel, prepare, scopeCache } from "../src/internal/gateway/prepare.js";
 import { fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, PROJECT_HEADER, REPO_HEADER, Routes, SEAL_HEADER, type Caller } from "../src/internal/gateway/routed.js";
-import { GatewayTransport, MAX_SEAL_REDIRECTS, rank, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
+import { GatewayTransport, listsModels, MAX_SEAL_REDIRECTS, rank, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
 import { shapeOf } from "../src/internal/transport/transport.js";
 import type { Catalog, Fetch, ModelPin, Policy } from "../src/options.js";
 import { SDK_VERSION } from "../src/version.js";
@@ -1468,6 +1468,32 @@ describe("GatewayTransport", () => {
       p.t.close();
       await expect(p.t.fetch("https://gateway.example/v1/models")).rejects.toThrow(/client is closed/);
       expect(p.listed).toHaveLength(4);
+    });
+
+    it("sends no body unsealed: a GET for the model list that is handed a body is not passed to the gateway", async () => {
+      const list = "https://gateway.example/v1/models";
+      // What decides is the body that the call hands over, in its init or in a Request.
+      const posted = (): Request => new Request(list, { method: "POST", body: '{"model":"test-model"}', headers: { "content-type": "application/json" } });
+      expect(listsModels(shapeOf(list))).toBe(true);
+      expect(listsModels(shapeOf(list, { method: "GET", body: null }))).toBe(true);
+      expect(listsModels(shapeOf(posted(), { method: "GET", body: null }))).toBe(true);
+      expect(listsModels(shapeOf(list, { method: "GET", body: '{"model":"test-model"}' }))).toBe(false);
+      expect(listsModels(shapeOf(list, { method: "GET", body: "" }))).toBe(false);
+      expect(listsModels(shapeOf(posted(), { method: "GET" }))).toBe(false);
+      expect(listsModels({ url: new URL(list), method: "GET", headers: new Headers(), hasBody: true })).toBe(false);
+
+      // Such a request is handled as any other with a body on a GET: refused before anything is sent.
+      const p = await picking([FIRST]);
+      const handed: [string | Request, RequestInit][] = [
+        [list, { method: "GET", body: '{"model":"test-model"}', headers: { "content-type": "application/json" } }],
+        [posted(), { method: "GET" }],
+      ];
+      for (const [input, init] of handed) {
+        const refused = p.t.fetch(input, init);
+        await expect(refused).rejects.toBeInstanceOf(ConfigurationError);
+        await expect(refused).rejects.toThrow(/GET method cannot have a body/);
+      }
+      expect([p.listed, p.urls, p.picks, p.g.seen]).toEqual([[], [], [], []]);
     });
 
     it("asks the gateway for a caller's first replica, verifies it from the answer's document, and seals to it", async () => {
