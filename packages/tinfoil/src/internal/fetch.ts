@@ -10,7 +10,6 @@ import type { AttestationFetcher, Fetch } from "../options.js";
 export const ATTESTATION_ENDPOINT = "/.well-known/tinfoil-attestation";
 export const SDK_NAME_HEADER = "Tinfoil-SDK";
 export const SDK_VERSION_HEADER = "Tinfoil-SDK-Version";
-export const AUTHORIZATION_HEADER = "Authorization";
 export const ATTESTATION_FETCH_TIMEOUT_MS = 30_000;
 export const MAX_ATTESTATION_BYTES = 32 << 20;
 const MAX_REDIRECTS = 10;
@@ -126,34 +125,22 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promi
   });
 }
 
-/** What a fetch sends besides the SDK headers. */
-export interface SentHeaders {
-  /** Sent with the request and with each redirect that is followed. */
-  readonly headers?: Readonly<Record<string, string>>;
-  /** The request's `Authorization` header, which a redirect to another origin doesn't carry. */
-  readonly authorization?: string;
-}
-
 /**
- * GET `url` with the SDK headers and `sent`, following at most ten HTTPS
- * redirects, within `timeoutMs` or until `signal` aborts. The runtime adds
- * no cookies or other credentials, even to a relay on the page's own
- * origin, so that nothing but `sent` identifies the caller. A credential in
- * `sent` stays on the origin that it is sent to, as when fetch follows a
- * redirect itself: once a redirect leaves that origin, the rest of the chain
- * goes without it.
+ * GET `url` with the SDK headers, following at most ten HTTPS redirects,
+ * within `timeoutMs` or until `signal` aborts. The request carries no
+ * cookies or other credentials, even to a relay on the page's own origin,
+ * so that nothing in it identifies the caller.
  */
-export async function getFollowingRedirects(url: string, fetchImpl: Fetch, signal: AbortSignal | undefined, timeoutMs: number = ATTESTATION_FETCH_TIMEOUT_MS, sent: SentHeaders = {}): Promise<Response> {
+export async function getFollowingRedirects(url: string, fetchImpl: Fetch, signal: AbortSignal | undefined, timeoutMs: number = ATTESTATION_FETCH_TIMEOUT_MS): Promise<Response> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
   let target = url;
-  let authorization = sent.authorization;
   for (let hops = 0; ; hops++) {
     const response = await fetchImpl(target, {
       method: "GET",
       redirect: "manual",
       credentials: "omit",
-      headers: { ...sent.headers, ...(authorization === undefined ? {} : { [AUTHORIZATION_HEADER]: authorization }), [SDK_NAME_HEADER]: SDK_NAME, [SDK_VERSION_HEADER]: SDK_VERSION },
+      headers: { [SDK_NAME_HEADER]: SDK_NAME, [SDK_VERSION_HEADER]: SDK_VERSION },
       signal: combined,
     });
     // A runtime that hides redirects (a browser) answers with an opaque
@@ -166,7 +153,6 @@ export async function getFollowingRedirects(url: string, fetchImpl: Fetch, signa
     const next = new URL(location, target);
     if (next.protocol !== "https:") throw new Error(`refusing redirect to non-HTTPS URL ${next.href}`);
     if (hops >= MAX_REDIRECTS) throw new Error(`stopped after ${MAX_REDIRECTS} redirects`);
-    if (next.origin !== new URL(target).origin) authorization = undefined;
     target = next.href;
   }
 }

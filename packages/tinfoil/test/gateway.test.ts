@@ -709,7 +709,6 @@ describe("fetchReplica", () => {
       ["a label that is no host name", () => answer({ [SEAL_HEADER]: "a/b" })],
       ["a label with a scheme", () => answer({ [SEAL_HEADER]: "https://replica.example" })],
       ["an error status", () => answer(undefined, 503)],
-      ["a redirect to plain HTTP", () => answer({ location: "http://gateway.example/replica-attestation" }, 302)],
     ];
     for (const [what, respond] of failures) {
       await expect(fetchReplica("https://gateway.example/", caller, "", nonce, [], gatewayAnswering(respond).fetch), what).rejects.toBeInstanceOf(NetworkError);
@@ -731,23 +730,23 @@ describe("fetchReplica", () => {
     await expect(stopped).rejects.toBe(reason);
   });
 
-  it("keeps the credential on the gateway's origin when a redirect leaves it", async () => {
-    const hops: Record<string, string> = {
-      "https://gateway.example/replica-attestation": "https://gateway.example/moved",
-      "https://gateway.example/moved": "https://elsewhere.example/replica-attestation",
-      "https://elsewhere.example/replica-attestation": "https://gateway.example/back",
-    };
-    const g = gatewayAnswering((url) => {
-      const location = hops[url.origin + url.pathname];
-      return location === undefined ? answer() : answer({ location }, 302);
-    });
-    expect((await fetchReplica("https://gateway.example/", caller, "prefix", nonce, [], g.fetch)).label).toBe(FIRST);
-    expect(g.asked.map((a) => [new URL(a.url).origin + new URL(a.url).pathname, a.headers.get("authorization"), a.headers.get(MODEL_HEADER)])).toEqual([
-      ["https://gateway.example/replica-attestation", "Bearer key", "m"],
-      ["https://gateway.example/moved", "Bearer key", "m"],
-      ["https://elsewhere.example/replica-attestation", null, "m"],
-      ["https://gateway.example/back", null, "m"],
-    ]);
+  it("follows no redirect of the request, which carries the credential, to another origin or to its own", async () => {
+    const targets = ["https://elsewhere.example/replica-attestation", "https://gateway.example/moved", "/moved", "http://gateway.example/replica-attestation"];
+    for (const location of targets) {
+      for (const status of [301, 302, 303, 307, 308]) {
+        // An answer that would pass, were the redirect followed to it.
+        const g = gatewayAnswering((url) => (url.pathname === "/replica-attestation" && url.origin === "https://gateway.example" ? answer({ location }, status) : answer()));
+        const redirected = fetchReplica("https://gateway.example/", caller, "prefix", nonce, [], g.fetch);
+        await expect(redirected, `${status} to ${location}`).rejects.toBeInstanceOf(NetworkError);
+        await expect(redirected, `${status} to ${location}`).rejects.toThrow(/redirected/);
+        // Nothing is sent to the redirect's target.
+        expect(g.asked.map((a) => a.url), `${status} to ${location}`).toEqual([`https://gateway.example/replica-attestation?nonce=${NONCE_HEX}`]);
+      }
+    }
+    // A browser hides a redirect behind an opaque response, which is refused as well.
+    const hidden = gatewayAnswering(() => ({ type: "opaqueredirect", status: 0, headers: new Headers(), body: null }) as unknown as Response);
+    await expect(fetchReplica("https://gateway.example/", caller, "", nonce, [], hidden.fetch)).rejects.toBeInstanceOf(NetworkError);
+    expect(hidden.asked).toHaveLength(1);
   });
 });
 

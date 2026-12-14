@@ -9,10 +9,12 @@
 import { NONCE_SIZE, toHex } from "@tinfoilsh/verifier";
 import { ConfigurationError, messageOf, NetworkError, TinfoilError } from "../../errors.js";
 import type { CatalogEntry, Fetch } from "../../options.js";
-import { ATTESTATION_FETCH_TIMEOUT_MS, getFollowingRedirects, isAuthority, MAX_ATTESTATION_BYTES, readBounded } from "../fetch.js";
+import { SDK_NAME, SDK_VERSION } from "../../version.js";
+import { ATTESTATION_FETCH_TIMEOUT_MS, isAuthority, MAX_ATTESTATION_BYTES, readBounded, SDK_NAME_HEADER, SDK_VERSION_HEADER } from "../fetch.js";
 import { replicaKey, type Replica } from "./policy.js";
 import { CACHE_PREFIX_HEADER, MODEL_HEADER } from "./prepare.js";
 
+export const AUTHORIZATION_HEADER = "Authorization";
 export const SEAL_HEADER = "X-Tinfoil-Seal";
 export const PROJECT_HEADER = "X-Tinfoil-Project";
 export const REPO_HEADER = "X-Tinfoil-Repo";
@@ -112,16 +114,19 @@ export function replicaAttestationURL(baseURL: string, nonce: Uint8Array, exclud
 
 /**
  * Asks the gateway at `baseURL` for a replica for `caller`'s request with
- * `prefix`, leaving out the replicas labeled in `exclude`, under the bounds
- * of an attestation fetch. The request carries the model, the caller's
- * `Authorization` header and the cache prefix, each when there is one, and
- * the SDK's identity headers. The answer's label, project and repository
- * are response headers, read through the standard `Headers` API, so a
- * browser reads them from another origin only when the response exposes
- * them with `Access-Control-Expose-Headers`. A model that the gateway
- * doesn't serve, which it answers with 404, is a {@link ConfigurationError};
- * any other failure, including a label that is missing, repeated or not a
- * host name, is a {@link NetworkError}, except that a fetch that stops
+ * `prefix`, leaving out the replicas labeled in `exclude`, within the time
+ * and size bounds of an attestation fetch. The request carries the model,
+ * the caller's `Authorization` header and the cache prefix, each when there
+ * is one, and the SDK's identity headers, and no cookies or other
+ * credentials of the runtime's. Because it carries the caller's credential,
+ * a redirect of it is never followed: nothing is sent to the redirect's
+ * target. The answer's label, project and repository are response headers,
+ * read through the standard `Headers` API, so a browser reads them from
+ * another origin only when the response exposes them with
+ * `Access-Control-Expose-Headers`. A model that the gateway doesn't serve,
+ * which it answers with 404, is a {@link ConfigurationError}; any other
+ * failure, including a redirect and a label that is missing, repeated or
+ * not a host name, is a {@link NetworkError}, except that a fetch that stops
  * because `signal` aborted rejects with the signal's reason.
  *
  * @experimental The gateway route is new; this API may change without a major version.
@@ -129,10 +134,18 @@ export function replicaAttestationURL(baseURL: string, nonce: Uint8Array, exclud
 export async function fetchReplica(baseURL: string, caller: Caller, prefix: string, nonce: Uint8Array, exclude: readonly string[], fetchImpl: Fetch, signal?: AbortSignal): Promise<PickedReplica> {
   if (nonce.length !== NONCE_SIZE) throw new ConfigurationError(`nonce must be ${NONCE_SIZE} bytes, got ${nonce.length}`);
   const target = replicaAttestationURL(baseURL, nonce, exclude);
-  const headers: Record<string, string> = { [MODEL_HEADER]: caller.model };
+  const headers: Record<string, string> = { [MODEL_HEADER]: caller.model, [SDK_NAME_HEADER]: SDK_NAME, [SDK_VERSION_HEADER]: SDK_VERSION };
+  if (caller.authorization !== "") headers[AUTHORIZATION_HEADER] = caller.authorization;
   if (prefix !== "") headers[CACHE_PREFIX_HEADER] = prefix;
+  const timeout = AbortSignal.timeout(ATTESTATION_FETCH_TIMEOUT_MS);
+  const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
   try {
-    const response = await getFollowingRedirects(target, fetchImpl, signal, ATTESTATION_FETCH_TIMEOUT_MS, { headers, authorization: caller.authorization === "" ? undefined : caller.authorization });
+    const response = await fetchImpl(target, { method: "GET", redirect: "manual", credentials: "omit", headers, signal: combined });
+    // A runtime that hides redirects (a browser) answers with an opaque response; any other hands the redirect back.
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status <= 399)) {
+      await response.body?.cancel();
+      throw new Error(`HTTP GET ${target}: redirected, which a request for a replica does not follow`);
+    }
     if (response.status > 299) {
       await response.body?.cancel();
       if (response.status === 404) throw new ConfigurationError(`model ${JSON.stringify(caller.model)} is not served by the gateway`);

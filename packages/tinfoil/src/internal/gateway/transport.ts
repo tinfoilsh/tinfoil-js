@@ -18,14 +18,13 @@ import { AttestationError, ConfigurationError, messageOf, NetworkError, type Tin
 import type { Catalog, Fetch, OnVerificationAttempt, ReplicaVerification, VerificationCheck } from "../../options.js";
 import { closedError } from "../dispose.js";
 import { Enclave, type EnclaveConfig } from "../enclave.js";
-import { AUTHORIZATION_HEADER } from "../fetch.js";
 import { checkEHBP, ehbpMode, unsealedFetch, type EHBPOptions } from "../transport/ehbp.js";
 import { withEnclaveURL } from "../transport/header.js";
 import { withReplay } from "../transport/replay.js";
 import { isKeyRejection, KeyedTransport, optionsOf, shapeOf, type RequestShape } from "../transport/transport.js";
 import { GatewayPolicy, replicaKey, replicaPin, type Replica } from "./policy.js";
 import { CACHE_PREFIX_HEADER, MODEL_HEADER, prepare } from "./prepare.js";
-import { fetchReplica, MAX_PICK_ATTEMPTS, Routes, SEAL_HEADER, type Caller } from "./routed.js";
+import { AUTHORIZATION_HEADER, fetchReplica, MAX_PICK_ATTEMPTS, Routes, SEAL_HEADER, type Caller } from "./routed.js";
 
 export const MAX_SEAL_REDIRECTS = 3;
 export const MAX_REROUTED = 1024;
