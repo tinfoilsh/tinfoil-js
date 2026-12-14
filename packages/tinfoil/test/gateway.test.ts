@@ -1682,11 +1682,14 @@ describe("GatewayTransport", () => {
       release();
       expect(await Promise.all(both)).toEqual([FIRST, FIRST]);
       expect(p.t.replicas().map((r) => [r.host, r.reference])).toEqual([[FIRST, "tinfoil-inference/one"], [FIRST, "tinfoil-inference/two"]]);
-      // The first of the two no longer verifies: the other is tried before the gateway is asked again.
+      // The first of the two no longer verifies: each is tried once, under its own entry, before the gateway is asked again.
       p.broken.add("tinfoil-inference/one");
       p.now += 2 * 3_600_000;
+      const verified = p.verified.length;
       expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
       expect(p.picks).toHaveLength(2);
+      // One attempt for the first, which fetches its document again after a failure, and one for the second.
+      expect(p.verified.slice(verified).map((v) => v.pin.project)).toEqual(["tinfoil-inference/one", "tinfoil-inference/one", "tinfoil-inference/two"]);
       const [one, two] = p.t.replicas();
       expect([one!.current, tagOf(two!.current)]).toEqual([undefined, FIRST]);
     });
