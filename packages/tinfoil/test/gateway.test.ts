@@ -16,7 +16,7 @@ import { GatewayPolicy, replicaPin } from "../src/internal/gateway/policy.js";
 import { objectMembers } from "../src/internal/cachesecret.js";
 import { MIN_PREFIX_PROMPT_BYTES, prefixInput, PREFIX_WINDOW_BYTES } from "../src/internal/gateway/cache-prefix.js";
 import { bearerCredential, CACHE_PREFIX_HEADER, MAX_BODY_BYTES, MODEL_HEADER, multipartModel, prepare, scopeCache } from "../src/internal/gateway/prepare.js";
-import { callerKey, fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, PROJECT_HEADER, REPO_HEADER, Routes, SEAL_HEADER, type Caller } from "../src/internal/gateway/routed.js";
+import { callerKey, fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, MAX_REPLICAS, PROJECT_HEADER, REPO_HEADER, Routes, SEAL_HEADER, type Caller } from "../src/internal/gateway/routed.js";
 import { GatewayTransport, listsModels, MAX_SEAL_REDIRECTS, rank, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
 import { shapeOf } from "../src/internal/transport/transport.js";
 import type { Catalog, Fetch, ModelPin, Policy } from "../src/options.js";
@@ -804,6 +804,21 @@ describe("Routes", () => {
     expect(kept).toBe(MAX_CALLERS);
     expect(routes.of(callers[MAX_CALLERS]!)).toHaveLength(1);
   });
+
+  it("gives a replica up for every caller, and leaves each caller its other replicas", async () => {
+    const routes = new Routes();
+    const [one, two, three] = await Promise.all(["Bearer 1", "Bearer 2", "Bearer 3"].map((authorization) => callerKey({ model: "m", authorization })));
+    routes.learn(one!, replica("given.example"));
+    routes.learn(two!, replica("kept.example"));
+    routes.learn(two!, replica("given.example"));
+    routes.learn(three!, replica("kept.example"));
+    routes.giveUp(replica("given.example"));
+    expect([one, two, three].map((caller) => routes.of(caller!).map((r) => r.host))).toEqual([[], ["kept.example"], ["kept.example"]]);
+    // The same label under another reference is another replica, which stays.
+    routes.learn(one!, { ...replica("kept.example"), ref: "tinfoil-inference/other" });
+    routes.giveUp(replica("kept.example"));
+    expect([one, two, three].map((caller) => routes.of(caller!).length)).toEqual([1, 0, 0]);
+  });
 });
 
 describe("GatewayTransport", () => {
@@ -1004,6 +1019,30 @@ describe("GatewayTransport", () => {
       expect(prefix).toMatch(/^[0-9a-f]{64}$/);
       expect(host).toBe((await rank(HOSTS, prefix, undefined))[0]);
     }
+  });
+
+  it("keeps a bounded number of replicas with a catalog too, and verifies again one that it gave up", async () => {
+    const models = Array.from({ length: MAX_REPLICAS + 1 }, (_, i) => `model-${i}`);
+    let documents = 0;
+    const t = transport({
+      policy: await GatewayPolicy.create(new Map(models.map((model) => [model, { repo: "tinfoilsh/test" }])), undefined, fixed(perHost())),
+      gatewayFetch: gateway().fetch,
+      catalog: () => catalogOf(Object.fromEntries(models.map((model) => [model, { repo: "tinfoilsh/test", hosts: ["only.example"] }]))),
+      documentFetch: async (input) => {
+        documents++;
+        return new Response(enclaveOf(input));
+      },
+    });
+    for (const model of models) await t.ensureVerified(model);
+    expect(documents).toBe(MAX_REPLICAS + 1);
+    const kept = t.replicas().map((r) => r.pinnedModel);
+    expect(kept).toHaveLength(MAX_REPLICAS);
+    expect([kept.includes(models[0]!), kept.includes(models[MAX_REPLICAS]!)]).toEqual([false, true]);
+    await t.ensureVerified(models[MAX_REPLICAS]!);
+    expect(documents).toBe(MAX_REPLICAS + 1);
+    await t.ensureVerified(models[0]!);
+    expect(documents).toBe(MAX_REPLICAS + 2);
+    expect(t.replicas()).toHaveLength(MAX_REPLICAS);
   });
 
   it("verifies a model's replicas in a fixed order on demand", async () => {
@@ -1650,6 +1689,40 @@ describe("GatewayTransport", () => {
       expect(p.picks).toHaveLength(2);
       const [one, two] = p.t.replicas();
       expect([one!.current, tagOf(two!.current)]).toEqual([undefined, FIRST]);
+    });
+
+    it("keeps a bounded number of replicas, and gives up the one used least recently for every caller", async () => {
+      // One label serves every model here; a replica is a label under a reference for a model.
+      const p = await picking([FIRST], { modelPins: new Map(), entry: { [PROJECT_HEADER]: "tinfoil-inference/test" } });
+      const model = (i: number): string => `model-${i}`;
+      const kept = (): string[] => p.t.replicas().map((r) => r.pinnedModel);
+      const asCaller = async (i: number): Promise<void> => {
+        const res = await p.t.fetch("https://gateway.example/v1/files", { headers: { [MODEL_HEADER]: model(i), authorization: "Bearer one" } });
+        expect(res.status).toBe(200);
+      };
+      // The second replica is known to two callers: one without a credential, and one with.
+      await p.t.ensureVerified(model(0));
+      await p.t.ensureVerified(model(1));
+      await asCaller(1);
+      for (let i = 2; i < MAX_REPLICAS; i++) await p.t.ensureVerified(model(i));
+      expect(kept()).toHaveLength(MAX_REPLICAS);
+      // The first replica is used again, so the second is now the one used least recently.
+      await p.t.ensureVerified(model(0));
+      const [picks, verified] = [p.picks.length, p.verified.length];
+      expect([picks, verified]).toEqual([MAX_REPLICAS + 1, MAX_REPLICAS]);
+
+      await p.t.ensureVerified(model(MAX_REPLICAS));
+      expect(kept()).toHaveLength(MAX_REPLICAS);
+      expect([kept().includes(model(0)), kept().includes(model(1)), kept().includes(model(MAX_REPLICAS))]).toEqual([true, false, true]);
+      // A replica that is kept needs nothing more.
+      await p.t.ensureVerified(model(0));
+      expect([p.picks.length, p.verified.length]).toEqual([picks + 1, verified + 1]);
+      // The one given up is gone from both of its callers: each asks the gateway again, and it is verified again, once.
+      await p.t.ensureVerified(model(1));
+      expect([p.picks.length, p.verified.length]).toEqual([picks + 2, verified + 2]);
+      await asCaller(1);
+      expect([p.picks.length, p.verified.length]).toEqual([picks + 3, verified + 2]);
+      expect(kept()).toHaveLength(MAX_REPLICAS);
     });
 
     it("moves on, on a reverify, from a replica that loses its verification", async () => {

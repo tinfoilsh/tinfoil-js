@@ -24,7 +24,7 @@ import { withReplay } from "../transport/replay.js";
 import { isKeyRejection, KeyedTransport, optionsOf, shapeOf, type RequestShape } from "../transport/transport.js";
 import { GatewayPolicy, replicaKey, replicaPin, type Replica } from "./policy.js";
 import { CACHE_PREFIX_HEADER, MODEL_HEADER, prepare } from "./prepare.js";
-import { AUTHORIZATION_HEADER, callerKey, fetchReplica, MAX_PICK_ATTEMPTS, Routes, SEAL_HEADER, type Caller } from "./routed.js";
+import { AUTHORIZATION_HEADER, callerKey, fetchReplica, MAX_PICK_ATTEMPTS, MAX_REPLICAS, Routes, SEAL_HEADER, type Caller } from "./routed.js";
 
 export const MAX_SEAL_REDIRECTS = 3;
 export const MAX_REROUTED = 1024;
@@ -60,6 +60,7 @@ export interface GatewayTransportConfig {
 
 /** One replica's verified transport, and the models requests to it named. */
 interface ReplicaTransport {
+  readonly replica: Replica;
   readonly keyed: KeyedTransport;
   readonly fetch: Fetch;
   readonly models: Set<string>;
@@ -78,7 +79,10 @@ export class GatewayTransport {
   readonly #config: GatewayTransportConfig;
   /** What the gateway has named for each caller, by a digest of the caller; unused with a caller's catalog. */
   readonly #routes = new Routes();
-  /** Each replica's transport while it is being built, then once built. */
+  /**
+   * Each replica's transport while it is being built, then once built: at
+   * most {@link MAX_REPLICAS} of them, from the least recently used.
+   */
   readonly #pending = new Map<string, Promise<ReplicaTransport>>();
   readonly #replicas = new Map<string, ReplicaTransport>();
   /** Cache prefix to the host the gateway last routed it to. */
@@ -117,8 +121,9 @@ export class GatewayTransport {
   }
 
   /**
-   * An entry for each replica that the transport has tried to verify,
-   * failed replicas included, without verifying anything, in host order.
+   * An entry for each replica that the transport has tried to verify and
+   * still keeps, failed replicas included, without verifying anything, in
+   * host order.
    */
   replicas(): ReplicaVerification[] {
     const results: ReplicaVerification[] = [];
@@ -332,17 +337,24 @@ export class GatewayTransport {
     return rt;
   }
 
-  /** One transport per replica, shared by concurrent first uses; a replica that can't be built is retried on its next use. */
+  /**
+   * One transport per replica, shared by concurrent first uses; a replica
+   * that can't be built is retried on its next use. Each use makes the
+   * replica the most recently used one.
+   */
   #replica(r: Replica): Promise<ReplicaTransport> {
     const key = replicaKey(r);
     const built = this.#replicas.get(key);
-    if (built !== undefined) return Promise.resolve(built);
+    if (built !== undefined) {
+      this.#keep(key, built);
+      return Promise.resolve(built);
+    }
     let pending = this.#pending.get(key);
     if (pending === undefined) {
       pending = this.#build(r);
       pending
         .then((rt) => {
-          this.#replicas.set(key, rt);
+          this.#keep(key, rt);
           // A replica built after the close is closed with the rest.
           if (this.#closed) rt.keyed.close();
         })
@@ -351,6 +363,23 @@ export class GatewayTransport {
       this.#pending.set(key, pending);
     }
     return pending;
+  }
+
+  /**
+   * Keeps `rt` as the most recently used replica. Beyond the bound, the
+   * replicas used least recently are given up, for every caller: a later
+   * request for one builds its transport, and so verifies it, again. A
+   * transport that is given up holds no connection to close, and a request
+   * that is already on it finishes there.
+   */
+  #keep(key: string, rt: ReplicaTransport): void {
+    this.#replicas.delete(key);
+    this.#replicas.set(key, rt);
+    for (const [oldest, given] of this.#replicas) {
+      if (this.#replicas.size <= MAX_REPLICAS) break;
+      this.#replicas.delete(oldest);
+      this.#routes.giveUp(given.replica);
+    }
   }
 
   async #build(r: Replica): Promise<ReplicaTransport> {
@@ -369,7 +398,7 @@ export class GatewayTransport {
       sleep: c.sleep,
     });
     const keyed = new KeyedTransport(enclave, ehbpMode(c.ehbp), c.clock);
-    return { keyed, fetch: replicaChain(keyed.fetch, r.host, c.baseURL), models: new Set() };
+    return { replica: r, keyed, fetch: replicaChain(keyed.fetch, r.host, c.baseURL), models: new Set() };
   }
 
   #remember(prefix: string, host: string): void {

@@ -24,6 +24,8 @@ export const REPLICA_ATTESTATION_PATH = "replica-attestation";
 export const MAX_CALLERS = 1024;
 /** How many replicas of one caller a transport keeps. */
 export const MAX_CALLER_REPLICAS = 64;
+/** How many replicas a transport keeps verification state for, whichever callers they belong to. */
+export const MAX_REPLICAS = 256;
 /** How many replicas a request asks the gateway for while each one fails verification. */
 export const MAX_PICK_ATTEMPTS = 3;
 
@@ -88,6 +90,14 @@ export class Routes {
     const rest = this.of(key).filter((r) => replicaKey(r) !== replicaKey(replica));
     if (rest.length === 0) this.#known.delete(key);
     else this.#known.set(key, rest);
+  }
+
+  /** Drops `replica` from the replicas known for every caller. */
+  giveUp(replica: Replica): void {
+    const given = replicaKey(replica);
+    for (const [key, known] of this.#known) {
+      if (known.some((r) => replicaKey(r) === given)) this.forget(key, replica);
+    }
   }
 }
 
