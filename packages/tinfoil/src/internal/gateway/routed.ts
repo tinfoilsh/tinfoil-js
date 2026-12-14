@@ -38,13 +38,22 @@ export interface Caller {
   readonly authorization: string;
 }
 
-/** A header value holds no NUL, so the model starts after the first one. */
-function callerKey(caller: Caller): string {
-  return `${caller.authorization}\0${caller.model}`;
+/**
+ * What a caller's replicas are kept under: the SHA-256 digest, in hex, of
+ * the caller's `Authorization` header and model, so that nothing keeps the
+ * header itself after the request that carried it.
+ *
+ * @experimental The gateway route is new; this API may change without a major version.
+ */
+export async function callerKey(caller: Caller): Promise<string> {
+  // A header value holds no NUL, so the model starts after the first one.
+  const identity = new TextEncoder().encode(`${caller.authorization}\0${caller.model}`);
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", identity)));
 }
 
 /**
- * For each caller, the replicas that the gateway named and that verified.
+ * For each caller, by its {@link callerKey}, the replicas that the gateway
+ * named and that verified.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -52,19 +61,18 @@ export class Routes {
   /** Each caller's replicas, oldest first, with the callers in the order that they were first given one. */
   readonly #known = new Map<string, readonly Replica[]>();
 
-  /** The replicas known for `caller`. */
-  of(caller: Caller): readonly Replica[] {
-    return this.#known.get(callerKey(caller)) ?? [];
+  /** The replicas known for the caller of `key`. */
+  of(key: string): readonly Replica[] {
+    return this.#known.get(key) ?? [];
   }
 
   /**
-   * Adds `replica` to the replicas known for `caller`. A full table gives up
-   * the replicas of its oldest caller, and a caller's full list its oldest
-   * replica.
+   * Adds `replica` to the replicas known for the caller of `key`. A full
+   * table gives up the replicas of its oldest caller, and a caller's full
+   * list its oldest replica.
    */
-  learn(caller: Caller, replica: Replica): void {
-    const key = callerKey(caller);
-    const known = this.#known.get(key) ?? [];
+  learn(key: string, replica: Replica): void {
+    const known = this.of(key);
     if (known.some((r) => replicaKey(r) === replicaKey(replica))) return;
     if (known.length === 0 && this.#known.size >= MAX_CALLERS) {
       for (const oldest of this.#known.keys()) {
@@ -75,10 +83,9 @@ export class Routes {
     this.#known.set(key, [...known.slice(known.length >= MAX_CALLER_REPLICAS ? 1 : 0), replica]);
   }
 
-  /** Drops `replica` from the replicas known for `caller`; a caller with none left takes no place in the table. */
-  forget(caller: Caller, replica: Replica): void {
-    const key = callerKey(caller);
-    const rest = this.of(caller).filter((r) => replicaKey(r) !== replicaKey(replica));
+  /** Drops `replica` from the replicas known for the caller of `key`; a caller with none left takes no place in the table. */
+  forget(key: string, replica: Replica): void {
+    const rest = this.of(key).filter((r) => replicaKey(r) !== replicaKey(replica));
     if (rest.length === 0) this.#known.delete(key);
     else this.#known.set(key, rest);
   }

@@ -7,7 +7,7 @@
  * replicas behind a mocked gateway, which picks them or serves a catalog's.
  */
 import { Identity } from "ehbp";
-import { createHmac, hkdfSync } from "node:crypto";
+import { createHash, createHmac, hkdfSync } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { beforeAll, describe, expect, it } from "vitest";
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
@@ -16,7 +16,7 @@ import { GatewayPolicy, replicaPin } from "../src/internal/gateway/policy.js";
 import { objectMembers } from "../src/internal/cachesecret.js";
 import { MIN_PREFIX_PROMPT_BYTES, prefixInput, PREFIX_WINDOW_BYTES } from "../src/internal/gateway/cache-prefix.js";
 import { bearerCredential, CACHE_PREFIX_HEADER, MAX_BODY_BYTES, MODEL_HEADER, multipartModel, prepare, scopeCache } from "../src/internal/gateway/prepare.js";
-import { fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, PROJECT_HEADER, REPO_HEADER, Routes, SEAL_HEADER, type Caller } from "../src/internal/gateway/routed.js";
+import { callerKey, fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, PROJECT_HEADER, REPO_HEADER, Routes, SEAL_HEADER, type Caller } from "../src/internal/gateway/routed.js";
 import { GatewayTransport, listsModels, MAX_SEAL_REDIRECTS, rank, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
 import { shapeOf } from "../src/internal/transport/transport.js";
 import type { Catalog, Fetch, ModelPin, Policy } from "../src/options.js";
@@ -753,9 +753,26 @@ describe("fetchReplica", () => {
 describe("Routes", () => {
   const replica = (host: string) => ({ host, ref: "tinfoil-inference/m", model: "m" });
 
-  it("keeps a bounded number of replicas for a caller, giving up the oldest", () => {
+  it("keeps a caller under a digest of its credential and model, not under the credential", async () => {
+    const caller: Caller = { model: "m", authorization: "Bearer secret-api-key" };
+    const key = await callerKey(caller);
+    // SHA-256 of the header, a NUL and the model, recomputed with Node's own primitive.
+    expect(key).toBe(createHash("sha256").update("Bearer secret-api-key\0m").digest("hex"));
+    expect(key).not.toContain("secret-api-key");
+    expect(await callerKey({ ...caller })).toBe(key);
+    const others: Caller[] = [
+      { model: "m", authorization: "Bearer other-api-key" },
+      { model: "other", authorization: "Bearer secret-api-key" },
+      { model: "m", authorization: "" },
+      // The model can't pass for a part of the header.
+      { model: "api-key\0m", authorization: "Bearer secret-" },
+    ];
+    expect(new Set([key, ...(await Promise.all(others.map(callerKey)))]).size).toBe(others.length + 1);
+  });
+
+  it("keeps a bounded number of replicas for a caller, giving up the oldest", async () => {
     const routes = new Routes();
-    const caller: Caller = { model: "m", authorization: "" };
+    const caller = await callerKey({ model: "m", authorization: "" });
     for (let i = 0; i <= MAX_CALLER_REPLICAS; i++) routes.learn(caller, replica(`r${i}.example`));
     // A replica that is already known takes no second place.
     routes.learn(caller, replica("r1.example"));
@@ -770,22 +787,22 @@ describe("Routes", () => {
     expect(routes.of(caller).filter((r) => r.host === "r2.example")).toHaveLength(2);
   });
 
-  it("keeps each caller's replicas apart, and a bounded number of callers, giving up one for a new one", () => {
+  it("keeps each caller's replicas apart, and a bounded number of callers, giving up one for a new one", async () => {
     const routes = new Routes();
-    const callerOf = (i: number): Caller => ({ model: "m", authorization: `Bearer ${i}` });
-    routes.learn(callerOf(0), replica("first.example"));
-    expect(routes.of({ model: "other", authorization: "Bearer 0" })).toEqual([]);
-    expect(routes.of({ model: "m", authorization: "" })).toEqual([]);
+    const callers = await Promise.all(Array.from({ length: MAX_CALLERS + 1 }, (_, i) => callerKey({ model: "m", authorization: `Bearer ${i}` })));
+    routes.learn(callers[0]!, replica("first.example"));
+    expect(routes.of(await callerKey({ model: "other", authorization: "Bearer 0" }))).toEqual([]);
+    expect(routes.of(await callerKey({ model: "m", authorization: "" }))).toEqual([]);
     // A caller without a replica left takes no place in the table.
-    const gone: Caller = { model: "gone", authorization: "" };
+    const gone = await callerKey({ model: "gone", authorization: "" });
     routes.learn(gone, replica("gone.example"));
     routes.forget(gone, replica("gone.example"));
-    for (let i = 1; i < MAX_CALLERS; i++) routes.learn(callerOf(i), replica("r.example"));
-    expect(routes.of(callerOf(0))).toHaveLength(1);
-    routes.learn(callerOf(MAX_CALLERS), replica("r.example"));
-    const kept = Array.from({ length: MAX_CALLERS + 1 }, (_, i) => routes.of(callerOf(i)).length).reduce((total, n) => total + n, 0);
+    for (let i = 1; i < MAX_CALLERS; i++) routes.learn(callers[i]!, replica("r.example"));
+    expect(routes.of(callers[0]!)).toHaveLength(1);
+    routes.learn(callers[MAX_CALLERS]!, replica("r.example"));
+    const kept = callers.map((caller) => routes.of(caller).length).reduce((total, n) => total + n, 0);
     expect(kept).toBe(MAX_CALLERS);
-    expect(routes.of(callerOf(MAX_CALLERS))).toHaveLength(1);
+    expect(routes.of(callers[MAX_CALLERS]!)).toHaveLength(1);
   });
 });
 
