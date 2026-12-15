@@ -16,7 +16,7 @@ import { GatewayPolicy, replicaPin } from "../src/internal/gateway/policy.js";
 import { objectMembers } from "../src/internal/cachesecret.js";
 import { MIN_PREFIX_PROMPT_BYTES, prefixInput, PREFIX_WINDOW_BYTES } from "../src/internal/gateway/cache-prefix.js";
 import { bearerCredential, CACHE_PREFIX_HEADER, MAX_BODY_BYTES, MODEL_HEADER, multipartModel, prepare, scopeCache } from "../src/internal/gateway/prepare.js";
-import { callerKey, fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, MAX_REPLICAS, PROJECT_HEADER, REPO_HEADER, Routes, SEAL_HEADER, type Caller } from "../src/internal/gateway/routed.js";
+import { callerKey, fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, MAX_REPLICAS, PROJECT_HEADER, refusalError, REPO_HEADER, Routes, SEAL_HEADER, type Caller, type PickedReplica } from "../src/internal/gateway/routed.js";
 import { GatewayTransport, listsModels, MAX_SEAL_REDIRECTS, rank, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
 import { shapeOf } from "../src/internal/transport/transport.js";
 import type { Catalog, Fetch, ModelPin, Policy } from "../src/options.js";
@@ -731,7 +731,7 @@ describe("fetchReplica", () => {
 
   it("asks the gateway with what it routes a request by, and reads the replica's label, entry and document from its answer", async () => {
     const mounted = gatewayAnswering(() => answer());
-    const picked = await fetchReplica("https://gateway.example/mount/", caller, "prefix", nonce, ["a", "b.example:8443"], mounted.fetch);
+    const picked = (await fetchReplica("https://gateway.example/mount/", caller, "prefix", nonce, ["a", "b.example:8443"], mounted.fetch)) as PickedReplica;
     expect(mounted.asked.map((a) => a.url)).toEqual([`https://gateway.example/mount/replica-attestation?nonce=${NONCE_HEX}&exclude=a,b.example%3A8443`]);
     const { headers, init } = mounted.asked[0]!;
     expect([headers.get(MODEL_HEADER), headers.get("authorization"), headers.get(CACHE_PREFIX_HEADER)]).toEqual(["m", "Bearer key", "prefix"]);
@@ -744,13 +744,13 @@ describe("fetchReplica", () => {
 
     // No credential is invented for a caller without one, and nothing is excluded before a replica failed.
     const root = gatewayAnswering(() => answer({ [SEAL_HEADER]: FIRST, [REPO_HEADER]: "tinfoilsh/m" }));
-    const bare = await fetchReplica("https://gateway.example/", { model: "m", authorization: "" }, "", nonce, [], root.fetch);
+    const bare = (await fetchReplica("https://gateway.example/", { model: "m", authorization: "" }, "", nonce, [], root.fetch)) as PickedReplica;
     expect(root.asked[0]!.url).toBe(`https://gateway.example/replica-attestation?nonce=${NONCE_HEX}`);
     expect([root.asked[0]!.headers.has("authorization"), root.asked[0]!.headers.has(CACHE_PREFIX_HEADER)]).toEqual([false, false]);
     expect(bare.entry).toEqual({ repo: "tinfoilsh/m", project: "", hosts: [FIRST] });
   });
 
-  it("reports an answer that names no single replica, or an error status, as a network error, and a model that the gateway doesn't serve as the caller's to fix", async () => {
+  it("reports an answer that names no single replica as a network error, and returns an error status as the gateway's answer", async () => {
     const twice = new Headers();
     twice.append(SEAL_HEADER, FIRST);
     twice.append(SEAL_HEADER, SECOND);
@@ -759,14 +759,28 @@ describe("fetchReplica", () => {
       ["two labels", () => answer(twice)],
       ["a label that is no host name", () => answer({ [SEAL_HEADER]: "a/b" })],
       ["a label with a scheme", () => answer({ [SEAL_HEADER]: "https://replica.example" })],
-      ["an error status", () => answer(undefined, 503)],
     ];
     for (const [what, respond] of failures) {
       await expect(fetchReplica("https://gateway.example/", caller, "", nonce, [], gatewayAnswering(respond).fetch), what).rejects.toBeInstanceOf(NetworkError);
     }
-    const unserved = fetchReplica("https://gateway.example/", caller, "", nonce, [], gatewayAnswering(() => answer(undefined, 404)).fetch);
-    await expect(unserved).rejects.toBeInstanceOf(ConfigurationError);
-    await expect(unserved).rejects.toThrow(/model "m" is not served by the gateway/);
+    // An error status is the gateway's answer in place of a replica: it comes back whole, whatever headers a replica's answer would need.
+    const refusals: [number, Record<string, string>, string][] = [
+      [404, { "content-type": "application/json" }, '{"error":{"message":"model not found"}}'],
+      [503, { "content-type": "application/json", "retry-after": "7" }, '{"error":{"message":"no healthy replica"}}'],
+      [429, { "content-type": "text/plain", "retry-after": "1", [SEAL_HEADER]: FIRST }, "slow down"],
+      [500, {}, ""],
+    ];
+    for (const [status, headers, body] of refusals) {
+      const refused = await fetchReplica("https://gateway.example/", caller, "", nonce, [], gatewayAnswering(() => new Response(body, { status, headers })).fetch);
+      expect(refused, String(status)).toBeInstanceOf(Response);
+      const got = refused as Response;
+      expect([got.status, Object.keys(headers).map((name) => [name, got.headers.get(name)]), await got.text()], String(status)).toEqual([status, Object.entries(headers), body]);
+    }
+    // A verification that no request started has no response to return such an answer as.
+    const unserved = refusalError("m", new Response(null, { status: 404 }));
+    expect(unserved).toBeInstanceOf(ConfigurationError);
+    expect(unserved.message).toMatch(/model "m" is not served by the gateway/);
+    for (const status of [400, 401, 429, 500, 503]) expect(refusalError("m", new Response(null, { status })), String(status)).toBeInstanceOf(NetworkError);
     const unreachable: Fetch = async () => {
       throw new TypeError("fetch failed");
     };
@@ -1469,6 +1483,8 @@ describe("GatewayTransport", () => {
         listed: [] as Request[],
         /** What the gateway answers a request sealed to `seal` with, instead of forwarding it. */
         refuse: (_seal: string): Response | undefined => undefined,
+        /** What the gateway answers a request for a replica with, instead of a replica. */
+        decline: (): Response | undefined => undefined,
       };
       const tagged = {
         checkPinVerifiability: () => {},
@@ -1516,6 +1532,8 @@ describe("GatewayTransport", () => {
           }
           const headers = new Headers(init?.headers);
           state.picks.push({ model: headers.get(MODEL_HEADER), authorization: headers.get("authorization"), prefix: headers.get(CACHE_PREFIX_HEADER), exclude: url.searchParams.get("exclude"), nonce: url.searchParams.get("nonce") });
+          const declined = state.decline();
+          if (declined !== undefined) return declined;
           const answer = state.picks.length;
           const label = state.answers[Math.min(answer, state.answers.length) - 1]!;
           await state.held;
@@ -1637,6 +1655,65 @@ describe("GatewayTransport", () => {
       expect(p.urls.length).toBeGreaterThan(0);
       expect([...new Set(p.urls.map((url) => new URL(url).origin))]).toEqual(["https://gateway.example"]);
       expect(p.t.replicas()).toMatchObject([{ host: FIRST, reference: "tinfoilsh/test", pinnedModel: MODEL, models: [MODEL] }]);
+    });
+
+    it("returns the gateway's error answer to a request for a replica as the request's response, and verifies and seals nothing", async () => {
+      const p = await picking([FIRST]);
+      const chat = (): Promise<Response> => p.t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: `{"model":"${MODEL}"}`, headers: { "content-type": "application/json", authorization: "Bearer one" } });
+      const refusals: [number, Record<string, string>, string][] = [
+        [404, { "content-type": "application/json" }, '{"error":{"message":"model not found","type":"invalid_request_error"}}'],
+        [503, { "content-type": "application/json", "retry-after": "7" }, '{"error":{"message":"no healthy replica","type":"service_unavailable"}}'],
+      ];
+      for (const [status, headers, body] of refusals) {
+        p.decline = () => new Response(body, { status, headers });
+        const res = await chat();
+        expect([res.status, res.headers.get("content-type"), res.headers.get("retry-after"), await res.text()], String(status)).toEqual([status, "application/json", headers["retry-after"] ?? null, body]);
+      }
+      // The gateway was asked once for each request, with the request's model and credential, and never again for it.
+      expect(p.picks).toMatchObject([{ model: MODEL, authorization: "Bearer one", exclude: null }, { model: MODEL, authorization: "Bearer one", exclude: null }]);
+      // Nothing else was fetched: no replica was verified, none was contacted, and nothing was sealed.
+      expect(p.urls.map((url) => new URL(url).pathname)).toEqual(["/replica-attestation", "/replica-attestation"]);
+      expect([p.verified, p.relayed, p.g.seen, p.t.replicas()]).toEqual([[], [], [], []]);
+
+      // A verification that no request started has no response to return the answer as: it fails, in the category of the answer.
+      const unprompted = [() => p.t.ensureVerified(MODEL), () => p.t.reverify(MODEL)];
+      p.decline = () => new Response("unknown model", { status: 404 });
+      for (const verify of unprompted) {
+        const unserved = verify();
+        await expect(unserved).rejects.toBeInstanceOf(ConfigurationError);
+        await expect(unserved).rejects.toThrow(new RegExp(`model "${MODEL}" is not served by the gateway`));
+      }
+      p.decline = () => new Response("no healthy replica", { status: 503, headers: { "retry-after": "7" } });
+      for (const verify of unprompted) {
+        const unavailable = verify();
+        await expect(unavailable).rejects.toBeInstanceOf(NetworkError);
+        await expect(unavailable).rejects.toThrow(/503/);
+      }
+
+      // A redirect is no answer to the request: it is not followed, and not returned.
+      p.decline = () => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/replica-attestation" } });
+      const redirected = chat();
+      await expect(redirected).rejects.toBeInstanceOf(NetworkError);
+      await expect(redirected).rejects.toThrow(/redirected/);
+      expect(p.urls.every((url) => new URL(url).origin === "https://gateway.example")).toBe(true);
+
+      // Nothing is kept of an error answer: the caller's next request asks again, and is sealed to the replica that the gateway then picks.
+      p.decline = () => undefined;
+      const asked = p.picks.length;
+      expect((await chat()).status).toBe(200);
+      expect(p.picks).toHaveLength(asked + 1);
+      expect(p.g.seen.map((seen) => seen.seal)).toEqual([FIRST]);
+    });
+
+    it("returns the gateway's error answer when it has no other replica than one that failed verification", async () => {
+      const p = await picking([FIRST]);
+      p.broken.add(FIRST);
+      p.decline = () => (p.picks.length === 1 ? undefined : new Response("no other replica", { status: 503 }));
+      const res = await p.t.fetch("https://gateway.example/v1/files", { headers: { [MODEL_HEADER]: MODEL } });
+      expect([res.status, await res.text()]).toEqual([503, "no other replica"]);
+      // The replica that failed was left out of the second request, and nothing was sealed to it.
+      expect(p.picks.map((pick) => pick.exclude)).toEqual([null, FIRST]);
+      expect(p.g.seen).toEqual([]);
     });
 
     it("refuses a request that names no model before the gateway is asked anything", async () => {

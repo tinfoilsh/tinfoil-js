@@ -28,6 +28,10 @@ export const MAX_CALLER_REPLICAS = 64;
 export const MAX_REPLICAS = 256;
 /** How many replicas a request asks the gateway for while each one fails verification. */
 export const MAX_PICK_ATTEMPTS = 3;
+/** The statuses of an error answer, from the first to the last, and the one of a model that the gateway doesn't serve. */
+const FIRST_ERROR_STATUS = 400;
+const LAST_ERROR_STATUS = 599;
+const NOT_FOUND_STATUS = 404;
 
 /**
  * Who a gateway picks replicas for: the requests for one model under one
@@ -140,15 +144,18 @@ export function replicaAttestationURL(baseURL: string, nonce: Uint8Array, exclud
  * target. The answer's label, project and repository are response headers,
  * read through the standard `Headers` API, so a browser reads them from
  * another origin only when the response exposes them with
- * `Access-Control-Expose-Headers`. A model that the gateway doesn't serve,
- * which it answers with 404, is a {@link ConfigurationError}; any other
- * failure, including a redirect and a label that is missing, repeated or
- * not a host name, is a {@link NetworkError}, except that a fetch that stops
- * because `signal` aborted rejects with the signal's reason.
+ * `Access-Control-Expose-Headers`. An error status, such as 404 for a model
+ * that the gateway doesn't serve or 503 for one without a healthy replica,
+ * is the gateway's answer in place of a replica: it is returned, read whole
+ * within the same bounds, with its status, headers and body, and nothing
+ * authenticates it. Any other failure, including a redirect and a label
+ * that is missing, repeated or not a host name, is a {@link NetworkError},
+ * except that a fetch that stops because `signal` aborted rejects with the
+ * signal's reason.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
-export async function fetchReplica(baseURL: string, caller: Caller, prefix: string, nonce: Uint8Array, exclude: readonly string[], fetchImpl: Fetch, signal?: AbortSignal): Promise<PickedReplica> {
+export async function fetchReplica(baseURL: string, caller: Caller, prefix: string, nonce: Uint8Array, exclude: readonly string[], fetchImpl: Fetch, signal?: AbortSignal): Promise<PickedReplica | Response> {
   if (nonce.length !== NONCE_SIZE) throw new ConfigurationError(`nonce must be ${NONCE_SIZE} bytes, got ${nonce.length}`);
   const target = replicaAttestationURL(baseURL, nonce, exclude);
   const headers: Record<string, string> = { [MODEL_HEADER]: caller.model, [SDK_NAME_HEADER]: SDK_NAME, [SDK_VERSION_HEADER]: SDK_VERSION };
@@ -163,9 +170,12 @@ export async function fetchReplica(baseURL: string, caller: Caller, prefix: stri
       await response.body?.cancel();
       throw new Error(`HTTP GET ${target}: redirected, which a request for a replica does not follow`);
     }
+    if (response.status >= FIRST_ERROR_STATUS && response.status <= LAST_ERROR_STATUS) {
+      const body = (await readBounded(response, MAX_ATTESTATION_BYTES, "gateway's answer to a request for a replica")) as Uint8Array<ArrayBuffer>;
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
     if (response.status > 299) {
       await response.body?.cancel();
-      if (response.status === 404) throw new ConfigurationError(`model ${JSON.stringify(caller.model)} is not served by the gateway`);
       throw new Error(`HTTP GET ${target}: ${response.status} ${response.statusText}`);
     }
     // A repeated header reads as one value that holds every label, which is no host name.
@@ -183,4 +193,17 @@ export async function fetchReplica(baseURL: string, caller: Caller, prefix: stri
     if (err instanceof TinfoilError) throw err;
     throw new NetworkError(messageOf(err), { cause: err });
   }
+}
+
+/**
+ * What `answer`, the gateway's error answer to a request for a replica of
+ * `model`, is to a verification that no request started, which has no
+ * response to return it as: a {@link ConfigurationError} for a model that
+ * the gateway doesn't serve, and a {@link NetworkError} for any other.
+ *
+ * @experimental The gateway route is new; this API may change without a major version.
+ */
+export function refusalError(model: string, answer: Response): TinfoilError {
+  if (answer.status === NOT_FOUND_STATUS) return new ConfigurationError(`model ${JSON.stringify(model)} is not served by the gateway`);
+  return new NetworkError(`gateway named no replica of model ${JSON.stringify(model)}: ${answer.status} ${answer.statusText}`.trimEnd());
 }

@@ -6,8 +6,9 @@
  * listing, and the OpenAI client over it.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
+import { AttestationError, ConfigurationError, findTinfoilError, NetworkError, TinfoilError } from "../src/errors.js";
 import { createGatewayHTTPClient, DEFAULT_GATEWAY_URL, fetchCatalog, GatewayHTTPClient, type GatewayClientSeams } from "../src/gateway-client.js";
+import { InternalServerError, NotFoundError } from "../src/openai.js";
 import { OpenAIClient } from "../src/openai-client.js";
 import type { Catalog, Fetch, GatewayOptions } from "../src/options.js";
 import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, SEV_SNP_REPORT_V1_FORMAT, UsageError, VerificationError, Verifier } from "../../verifier/src/index.js";
@@ -26,15 +27,22 @@ const API_URL = `${GATEWAY_URL}v1/`;
 const CATALOG: Record<string, { repo: string; hosts: string[] }> = { "test-model": { repo: "tinfoilsh/test", hosts: ["replica-a.example", "replica-b.example"] }, other: { repo: "tinfoilsh/other", hosts: ["o.example"] } };
 /** Pins both of the gateway's models to the repositories that it names. */
 const PINS = new Map([["test-model", { repo: "tinfoilsh/test" }], ["other", { repo: "tinfoilsh/other" }]]);
+/** A model that the local gateway serves and has no healthy replica of. */
+const DRAINED = "drained-model";
+/** The local gateway's error answers to a request for a replica: for a model that it doesn't serve, and for one without a healthy replica. */
+const NOT_SERVED = { status: 404, headers: { "content-type": "application/json" }, body: '{"error":{"message":"model not found","type":"invalid_request_error","code":"model_not_found"}}' };
+const NO_REPLICA = { status: 503, headers: { "content-type": "application/json", "retry-after": "7" }, body: '{"error":{"message":"no healthy replica","type":"service_unavailable"}}' };
 let gateway: EhbpServer;
 
 /** The local gateway's answer to a request for a replica: the first of the model's replicas that the request doesn't exclude. */
 function pickReplica(seen: Seen): Reply {
-  const entry = CATALOG[String(seen.headers["x-tinfoil-model"])];
-  if (entry === undefined) return { status: 404, headers: { "content-type": "text/plain" }, body: "unknown model" };
+  const model = String(seen.headers["x-tinfoil-model"]);
+  if (model === DRAINED) return NO_REPLICA;
+  const entry = CATALOG[model];
+  if (entry === undefined) return NOT_SERVED;
   const excluded = (new URL(seen.path, GATEWAY_URL).searchParams.get("exclude") ?? "").split(",");
   const label = entry.hosts.find((host) => !excluded.includes(host));
-  if (label === undefined) return { status: 503, headers: { "content-type": "text/plain" }, body: "no healthy replicas" };
+  if (label === undefined) return NO_REPLICA;
   return { headers: { "content-type": "application/octet-stream", "x-tinfoil-seal": label, "x-tinfoil-repo": entry.repo }, body: new Uint8Array([1]) };
 }
 
@@ -259,15 +267,28 @@ describe("GatewayHTTPClient", () => {
     expect(own.calls).toHaveLength(fetched);
   });
 
-  it("refuses other origins, upgrades, and models that the gateway or the policy doesn't serve", async () => {
+  it("refuses other origins, upgrades, and models that the policy doesn't serve, and returns the gateway's answer for one that the gateway doesn't", async () => {
     await expect(client.fetch("https://other.example/v1/models")).rejects.toThrow(/client is bound/);
     await expect(client.fetch(`${API_URL}realtime`, { headers: { upgrade: "websocket" } })).rejects.toThrow(/protocol upgrade/);
     const sealed = (): number => gateway.seen.filter((seen) => seen.sealed).length;
     const before = sealed();
-    // The gateway answers a request for a replica of a model that it doesn't serve with 404.
-    const unknown = client.fetch(`${API_URL}chat/completions`, { method: "POST", body: '{"model":"unknown"}', headers: { "content-type": "application/json" } });
-    await expect(unknown).rejects.toBeInstanceOf(ConfigurationError);
-    await expect(unknown).rejects.toThrow(/model "unknown" is not served by the gateway/);
+    // The gateway's error answer to a request for a replica, of a model that it doesn't serve or that has no healthy
+    // replica, is the answer to the request that asked: its status, headers and body, and no error of the client's.
+    for (const [model, answer] of [["unknown", NOT_SERVED], [DRAINED, NO_REPLICA]] as const) {
+      const fetched = relayedIn(s.calls).length + picksIn(s.calls).length;
+      const res = await client.fetch(`${API_URL}chat/completions`, { method: "POST", body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }), headers: { "content-type": "application/json", authorization: "Bearer k" } });
+      expect([res.status, res.headers.get("content-type"), res.headers.get("retry-after"), await res.text()], model).toEqual([answer.status, "application/json", (answer.headers as Record<string, string>)["retry-after"] ?? null, answer.body]);
+      // One request for a replica, and no replica contacted: nothing is fetched for a verification, and nothing is sealed.
+      expect([picksIn(s.calls).length + relayedIn(s.calls).length, sealed()], model).toEqual([fetched + 1, before]);
+      expect(gateway.seen[gateway.seen.length - 1]!.path, model).toMatch(/^\/replica-attestation\?/);
+    }
+    // A verification that no request started has no response to return that answer as, and fails.
+    for (const verify of [() => client.ensureVerified("unknown"), () => client.reverify("unknown")]) {
+      const unknown = verify();
+      await expect(unknown).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(unknown).rejects.toThrow(/model "unknown" is not served by the gateway/);
+    }
+    for (const verify of [() => client.ensureVerified(DRAINED), () => client.reverify(DRAINED)]) await expect(verify()).rejects.toBeInstanceOf(NetworkError);
     // The gateway serves "other", but this client has no pin for it: nothing is verified or sealed.
     const relayed = relayedIn(s.calls).length;
     await expect(client.ensureVerified("other")).rejects.toThrow(/model "other" is not pinned/);
@@ -584,6 +605,29 @@ describe("OpenAIClient<GatewayHTTPClient>", () => {
     expectWithOptionsRefusesTransportOptions(ai);
     // The API path joins under the gateway's URL, as under an EHBP proxy.
     expect(new OpenAIClient(ai.httpClient, { apiKey: "k", apiPath: "/openai/v1" }).baseURL).toBe(`${GATEWAY_URL}openai/v1/`);
+  });
+
+  it("reports the gateway's error answer to a request for a replica as the OpenAI client's own API error, not as an SDK error", async () => {
+    const s = seams();
+    const ai = await openAIOver(createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { ...s, verifier: verifier(gateway.publicKeyHex) }), { apiKey: "k", maxRetries: 0 });
+    const failureOf = (model: string): Promise<unknown> => ai.chat.completions.create({ model, messages: [{ role: "user", content: "hi" }] }).then(() => undefined, (err: unknown) => err);
+    const sealed = gateway.seen.filter((seen) => seen.sealed).length;
+    const unserved = await failureOf("unknown");
+    expect(unserved).toBeInstanceOf(NotFoundError);
+    expect(unserved).toMatchObject({ status: 404, code: "model_not_found", type: "invalid_request_error", message: expect.stringMatching(/model not found/) });
+    const drained = await failureOf(DRAINED);
+    expect(drained).toBeInstanceOf(InternalServerError);
+    expect(drained).toMatchObject({ status: 503, message: expect.stringMatching(/no healthy replica/) });
+    expect((drained as InternalServerError).headers?.get("retry-after")).toBe("7");
+    for (const err of [unserved, drained]) {
+      expect(err).not.toBeInstanceOf(TinfoilError);
+      expect(findTinfoilError(err)).toBeUndefined();
+    }
+    // Each request asked the gateway once, and nothing was verified or sealed.
+    expect(s.calls).toHaveLength(2);
+    expect(picksIn(s.calls)).toHaveLength(2);
+    expect(gateway.seen.filter((seen) => seen.sealed)).toHaveLength(sealed);
+    expect(ai.httpClient.replicas()).toEqual([]);
   });
 });
 

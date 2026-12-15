@@ -89,7 +89,12 @@ export async function createGatewayHTTPClient(options: GatewayOptions, seams: Ga
  * @experimental The gateway route is new; this API may change without a major version.
  */
 export class GatewayHTTPClient {
-  /** As {@link EnclaveHTTPClient.fetch}. */
+  /**
+   * As {@link EnclaveHTTPClient.fetch}. When the gateway answers the request
+   * for a replica with an error status, such as 404 for a model that it
+   * doesn't serve, that answer is returned as the request's response:
+   * nothing is verified or sealed, and nothing authenticates the answer.
+   */
   readonly fetch: Fetch;
   /**
    * The gateway's URL, the `url` option or Tinfoil's gateway by default:

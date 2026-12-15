@@ -24,7 +24,7 @@ import { withReplay } from "../transport/replay.js";
 import { isKeyRejection, KeyedTransport, optionsOf, shapeOf, type RequestShape } from "../transport/transport.js";
 import { GatewayPolicy, replicaKey, replicaPin, type Replica } from "./policy.js";
 import { CACHE_PREFIX_HEADER, MODEL_HEADER, prepare } from "./prepare.js";
-import { AUTHORIZATION_HEADER, callerKey, fetchReplica, MAX_PICK_ATTEMPTS, MAX_REPLICAS, Routes, SEAL_HEADER, type Caller } from "./routed.js";
+import { AUTHORIZATION_HEADER, callerKey, fetchReplica, MAX_PICK_ATTEMPTS, MAX_REPLICAS, refusalError, Routes, SEAL_HEADER, type Caller } from "./routed.js";
 
 export const MAX_SEAL_REDIRECTS = 3;
 export const MAX_REROUTED = 1024;
@@ -174,14 +174,17 @@ export class GatewayTransport {
    * the replica is one that the gateway gives a caller without a credential.
    * As with a catalog, a failure to verify again that keeps a valid
    * verification is the outcome, and one that discards it moves on to
-   * another replica, which the gateway is asked for.
+   * another replica, which the gateway is asked for. An error answer of the
+   * gateway has no response to be returned as, and is the failure.
    */
   async #verifyPicked(model: string, signal: AbortSignal | undefined, force: boolean): Promise<VerificationReport> {
     const caller: Caller = { model, authorization: "" };
     const key = await callerKey(caller);
     let failure: unknown;
     for (let attempt = 0; attempt < MAX_PICK_ATTEMPTS; attempt++) {
-      const { replica, rt } = await this.#named(caller, key, "", signal);
+      const named = await this.#named(caller, key, "", signal);
+      if (named instanceof Response) throw refusalError(model, named);
+      const { replica, rt } = named;
       if (!force) return rt.keyed.ensureVerified(signal);
       try {
         return await rt.keyed.reverify(signal);
@@ -223,6 +226,8 @@ export class GatewayTransport {
     const prefix = prepared.headers.get(CACHE_PREFIX_HEADER) ?? "";
     const catalog = this.#config.catalog;
     const candidate = catalog !== undefined ? await this.#listed(catalog, model, prefix, signal) : await this.#named(caller, await callerKey(caller), prefix, signal);
+    // The gateway's refusal to pick a replica is its answer to the request: nothing was verified or sealed.
+    if (candidate instanceof Response) return candidate;
     let { replica, rt } = candidate;
     const url = shape.url.toString();
     for (let redirects = 0; ; redirects++) {
@@ -274,11 +279,12 @@ export class GatewayTransport {
    * gateway picks, and its transport: the first that verifies of the
    * replicas that the gateway has named for the caller, which are kept
    * under `key`, in the prefix's order, and with none of those the replica
-   * that the gateway picks. A replica of the caller that no longer verifies
-   * is forgotten. A caller that names no model is a
-   * {@link ConfigurationError}, and the gateway is asked nothing.
+   * that the gateway picks, or the error answer that it gives instead. A
+   * replica of the caller that no longer verifies is forgotten. A caller
+   * that names no model is a {@link ConfigurationError}, and the gateway is
+   * asked nothing.
    */
-  async #named(caller: Caller, key: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate> {
+  async #named(caller: Caller, key: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate | Response> {
     if (caller.model.trim() === "") throw new ConfigurationError("request names no model");
     const known = this.#routes.of(key);
     // Two answers can name one label for different references, so a label can stand for more than one replica.
@@ -300,11 +306,11 @@ export class GatewayTransport {
    * returns it once its attestation, which comes with the answer, verifies
    * under the policy resolved for the model from what the answer names. A
    * replica that fails is left out of the next answer, up to
-   * {@link MAX_PICK_ATTEMPTS} answers, and nothing is sealed to it. The
-   * request for a replica carries the caller's credential; what is kept of
-   * the caller is `key`.
+   * {@link MAX_PICK_ATTEMPTS} answers, and nothing is sealed to it. An error
+   * answer of the gateway is returned as it is. The request for a replica
+   * carries the caller's credential; what is kept of the caller is `key`.
    */
-  async #picked(caller: Caller, key: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate> {
+  async #picked(caller: Caller, key: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate | Response> {
     const c = this.#config;
     const exclude: string[] = [];
     let failure: unknown;
@@ -313,6 +319,7 @@ export class GatewayTransport {
       signal?.throwIfAborted();
       const nonce = (c.nonce ?? randomNonce)();
       const picked = await fetchReplica(c.baseURL, caller, prefix, nonce, exclude, c.documentFetch ?? ((input, init) => fetch(input, init)), signal);
+      if (picked instanceof Response) return picked;
       const replica: Replica = { ...c.policy.resolve(caller.model, new Map([[caller.model, picked.entry]])).replica, host: picked.label };
       const rt = await this.#replica(replica);
       // A replica that another caller's requests verified needs no more.
