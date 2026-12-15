@@ -284,9 +284,9 @@ const SPEC_SECRET = "test-secret";
 const SPEC_AUTHORIZATION = "Bearer test-api-key";
 const CHAT_PATH = "/v1/chat/completions";
 
-/** The cache salt and prefix of a request with `body` to `path`, under the vector's secret and credential. */
-async function cacheScopeOf(path: string, body: string): Promise<{ salt: string | undefined; prefix: string | null }> {
-  const headers = new Headers({ authorization: SPEC_AUTHORIZATION });
+/** The cache salt and prefix of a request with `body` to `path`, under the vector's secret and, unless another is given, its credential. */
+async function cacheScopeOf(path: string, body: string, authorization = SPEC_AUTHORIZATION): Promise<{ salt: string | undefined; prefix: string | null }> {
+  const headers = new Headers({ authorization });
   const text = await scopeCache(headers, path, body, SPEC_SECRET);
   return { salt: (JSON.parse(text) as { cache_salt?: string }).cache_salt, prefix: headers.get(CACHE_PREFIX_HEADER) };
 }
@@ -343,6 +343,57 @@ describe("prepare", () => {
     expect(noKey.salt).not.toBe(other.salt);
     expect(noKey.prefix).not.toBe(other.prefix);
     expect(bearerCredential("Bearer  k ")).toBe("k");
+  });
+
+  it("keys the cache scope on an access token's subject, and on any other credential itself", async () => {
+    const scopeOf = (credential: string) => cacheScopeOf(CHAT_PATH, SPEC_BODY, `Bearer ${credential}`);
+    // The vector's scope under `identity`, recomputed with Node's own primitives.
+    const scopeUnder = (identity: string) => ({
+      salt: Buffer.from(hkdfSync("sha256", SPEC_SECRET, identity, "tinfoil/client-cache-salt/v2", 32)).toString("base64url"),
+      prefix: createHmac("sha256", Buffer.from(hkdfSync("sha256", SPEC_SECRET, identity, "tinfoil/client-cache-route/v3", 32)))
+        .update(chatPrefixInput(SPEC_BODY), "latin1")
+        .digest("hex"),
+    });
+    expect(scopeUnder("test-api-key")).toEqual({ salt: SPEC_SALT, prefix: SPEC_PREFIX });
+    // The specification's tokens of the subject test-api-key: one typed at+jwt, one typed application/AT+JWT with other claims and another signature.
+    for (const token of [
+      "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl",
+      "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU",
+    ]) {
+      expect(await scopeOf(token), token).toEqual({ salt: SPEC_SALT, prefix: SPEC_PREFIX });
+    }
+    // The specification's token typed JWT is a credential like any other.
+    const typedJWT = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl";
+    expect((await scopeOf(typedJWT)).salt).toBe("wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k");
+    expect(await scopeOf(typedJWT)).toEqual(scopeUnder(typedJWT));
+
+    const part = (value: unknown): string => Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64url");
+    const header = part({ alg: "ES256", typ: "at+jwt" });
+    const payload = part({ sub: "test-api-key" });
+    const signature = part("signature");
+    // A subject is the string that the payload's JSON encodes, and another subject is another caller.
+    expect(await scopeOf(`${header}.${part({ sub: "us\u00e9r-1" })}.${signature}`)).toEqual(scopeUnder("us\u00e9r-1"));
+    const notAccessTokens: Record<string, string> = {
+      "an empty third part": `${header}.${payload}.`,
+      "a third part outside the alphabet": `${header}.${payload}.sig!`,
+      "a third part in the standard alphabet": `${header}.${payload}.a+b/`,
+      "a padded third part": `${header}.${payload}.c2lnbg==`,
+      "a third part of one character": `${header}.${payload}.c`,
+      "no sub": `${header}.${part({ exp: 1 })}.${signature}`,
+      "an empty sub": `${header}.${part({ sub: "" })}.${signature}`,
+      "a sub that is not a string": `${header}.${part({ sub: 7 })}.${signature}`,
+      "a payload that is not JSON": `${header}.${part("test-api-key")}.${signature}`,
+      "a header that is not JSON": `${part("at+jwt")}.${payload}.${signature}`,
+      "a header without a type": `${part({ alg: "ES256" })}.${payload}.${signature}`,
+      "a header behind a byte order mark": `${part('\ufeff{"typ":"at+jwt"}')}.${payload}.${signature}`,
+      "two parts": `${header}.${payload}`,
+      "four parts": `${header}.${payload}.${signature}.${signature}`,
+    };
+    for (const [name, credential] of Object.entries(notAccessTokens)) {
+      const scoped = await scopeOf(credential);
+      expect(scoped, name).toEqual(scopeUnder(credential));
+      expect(scoped.salt, name).not.toBe(SPEC_SALT);
+    }
   });
 
   it("replaces an empty-string secret member, and a caller's prefix only when it has a secret", async () => {

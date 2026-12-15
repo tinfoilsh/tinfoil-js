@@ -24,6 +24,10 @@ export const CACHE_SALT_FIELD = "cache_salt";
 export const MAX_BODY_BYTES = 64 << 20;
 const CACHE_SALT_DOMAIN_TAG = "tinfoil/client-cache-salt/v2";
 const CACHE_ROUTE_DOMAIN_TAG = "tinfoil/client-cache-route/v3";
+const ACCESS_TOKEN_PARTS = 3;
+const ACCESS_TOKEN_TYPE = "at+jwt";
+const MEDIA_TYPE_PREFIX = "application/";
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 /** A request's body as the gateway transport sends it: the caller's, or the bytes it read and may send again. */
 export type PreparedBody = BodyInit | null | undefined;
@@ -111,12 +115,12 @@ async function scope(headers: Headers, path: string, text: string, members: read
   }
   if (secret === "") secret = clientSecret;
   if (secret === "") return text;
-  const apiKey = bearerCredential(headers.get("authorization") ?? "");
-  const salt = await hkdf(secret, apiKey, CACHE_SALT_DOMAIN_TAG);
+  const identity = cacheIdentity(bearerCredential(headers.get("authorization") ?? ""));
+  const salt = await hkdf(secret, identity, CACHE_SALT_DOMAIN_TAG);
   headers.delete(CACHE_PREFIX_HEADER);
   const input = prefixInput(path, text, members);
   if (input !== undefined) {
-    const key = await hkdf(secret, apiKey, CACHE_ROUTE_DOMAIN_TAG);
+    const key = await hkdf(secret, identity, CACHE_ROUTE_DOMAIN_TAG);
     headers.set(CACHE_PREFIX_HEADER, await hmacHex(key, input));
   }
   let out = text;
@@ -149,6 +153,52 @@ export function bearerCredential(authorization: string): string {
   if (space < 0) return "";
   if (trimmed.slice(0, space).toLowerCase() !== "bearer") return "";
   return trimmed.slice(space + 1).trim();
+}
+
+/**
+ * Whom a cache scope belongs to: the subject of `credential` when it is an
+ * access token, so that a caller keeps its cache salt and prefix when its
+ * token is renewed, and `credential` itself otherwise. An access token has
+ * three parts in unpadded base64url: a JSON object whose `typ` is `at+jwt`,
+ * in any case and with or without a leading `application/`, a JSON object
+ * whose `sub` is a non-empty string, and at least one byte. Nothing in the
+ * token is verified and the subject authorizes nothing: the replica
+ * verifies the token before it serves the request.
+ */
+function cacheIdentity(credential: string): string {
+  const parts = credential.split(".");
+  if (parts.length !== ACCESS_TOKEN_PARTS) return credential;
+  const [header, payload, signature] = parts as [string, string, string];
+  if (base64urlBytes(signature) === undefined) return credential;
+  const type = jsonObject(header)?.typ;
+  if (typeof type !== "string") return credential;
+  const lower = type.toLowerCase();
+  if ((lower.startsWith(MEDIA_TYPE_PREFIX) ? lower.slice(MEDIA_TYPE_PREFIX.length) : lower) !== ACCESS_TOKEN_TYPE) return credential;
+  const subject = jsonObject(payload)?.sub;
+  return typeof subject === "string" && subject !== "" ? subject : credential;
+}
+
+/** The bytes that `text` is the unpadded base64url encoding of, at least one, and undefined for any other text. */
+function base64urlBytes(text: string): Uint8Array<ArrayBuffer> | undefined {
+  if (!BASE64URL.test(text)) return undefined;
+  try {
+    return Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The JSON object that `text` is the unpadded base64url encoding of, and undefined for any other text. */
+function jsonObject(text: string): Record<string, unknown> | undefined {
+  const bytes = base64urlBytes(text);
+  if (bytes === undefined) return undefined;
+  try {
+    // A byte order mark stays in the text, where it is not JSON.
+    const value = JSON.parse(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes)) as unknown;
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function hkdf(secret: string, salt: string, info: string): Promise<Uint8Array<ArrayBuffer>> {
