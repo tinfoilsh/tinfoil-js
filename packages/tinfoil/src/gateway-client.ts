@@ -94,8 +94,9 @@ export class GatewayHTTPClient {
    * for a replica with an error status, such as 404 for a model that it
    * doesn't serve, that answer is returned as the request's response:
    * nothing is verified or sealed, and nothing authenticates the answer.
-   * Once a replica has failed verification for the request, the request
-   * fails with that error, whatever the gateway answers afterwards.
+   * After a replica has failed verification for the request, such an
+   * answer to the request for another replica doesn't replace that
+   * failure: the request fails with the verification error.
    */
   readonly fetch: Fetch;
   /**
