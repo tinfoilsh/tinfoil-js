@@ -275,8 +275,15 @@ describe("GatewayHTTPClient", () => {
     expect(relayedIn(s.calls)).toHaveLength(relayed);
     expect(sealed()).toBe(before);
     expect(client.replicas().every((r) => r.pinnedModel === "test-model")).toBe(true);
-    // A request that names no model, other than the one for the model list, has no replica to go to.
-    await expect(client.fetch(`${API_URL}files`)).rejects.toThrow(/model "" is not served by the gateway/);
+    // A request that names no model, other than the one for the model list, has no replica to go to: the gateway is asked nothing.
+    const received = gateway.seen.length;
+    const nameless = [() => client.fetch(`${API_URL}files`), () => client.fetch(`${API_URL}chat/completions`, { method: "POST", body: '{"messages":[]}', headers: { "content-type": "application/json" } })];
+    for (const send of nameless) {
+      const refused = send();
+      await expect(refused).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(refused).rejects.toThrow(/request names no model/);
+    }
+    expect(gateway.seen).toHaveLength(received);
     const swapped = await createGatewayHTTPClient(
       { url: GATEWAY_URL, modelPins: new Map([["other", { repo: "tinfoilsh/pinned-elsewhere" }]]) },
       { ...seams(), verifier: verifier(gateway.publicKeyHex) });

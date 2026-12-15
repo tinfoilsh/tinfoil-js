@@ -275,9 +275,11 @@ export class GatewayTransport {
    * replicas that the gateway has named for the caller, which are kept
    * under `key`, in the prefix's order, and with none of those the replica
    * that the gateway picks. A replica of the caller that no longer verifies
-   * is forgotten.
+   * is forgotten. A caller that names no model is a
+   * {@link ConfigurationError}, and the gateway is asked nothing.
    */
   async #named(caller: Caller, key: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate> {
+    if (caller.model.trim() === "") throw new ConfigurationError("request names no model");
     const known = this.#routes.of(key);
     // Two answers can name one label for different references, so a label can stand for more than one replica.
     for (const label of await rank([...new Set(known.map((replica) => replica.host))], prefix, this.#rerouted.get(prefix))) {

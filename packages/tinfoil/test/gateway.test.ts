@@ -1639,6 +1639,25 @@ describe("GatewayTransport", () => {
       expect(p.t.replicas()).toMatchObject([{ host: FIRST, reference: "tinfoilsh/test", pinnedModel: MODEL, models: [MODEL] }]);
     });
 
+    it("refuses a request that names no model before the gateway is asked anything", async () => {
+      const p = await picking([FIRST]);
+      const post = (body: string): Promise<Response> => p.t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body, headers: { "content-type": "application/json" } });
+      const refused: [string, () => Promise<unknown>][] = [
+        ["a body that is not JSON", () => post("not JSON")],
+        ["a JSON body without a model", () => post('{"messages":[]}')],
+        ["a JSON body with a blank model", () => post('{"model":" "}')],
+        ["a request without a body", () => p.t.fetch("https://gateway.example/v1/files")],
+        ["a verification of no model", () => p.t.ensureVerified("")],
+        ["another verification of a blank model", () => p.t.reverify(" ")],
+      ];
+      for (const [what, call] of refused) {
+        const pending = call();
+        await expect(pending, what).rejects.toBeInstanceOf(ConfigurationError);
+        await expect(pending, what).rejects.toThrow(/names no model/);
+      }
+      expect([p.urls, p.picks, p.g.seen]).toEqual([[], [], []]);
+    });
+
     it("keeps the replicas that the gateway moves a caller to", async () => {
       const p = await picking([FIRST]);
       p.reroute = (seal) => (seal === FIRST ? SECOND : undefined);
