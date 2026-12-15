@@ -307,7 +307,8 @@ export class GatewayTransport {
    * under the policy resolved for the model from what the answer names. A
    * replica that fails is left out of the next answer, up to
    * {@link MAX_PICK_ATTEMPTS} answers, and nothing is sealed to it. An error
-   * answer of the gateway is returned as it is. The request for a replica
+   * answer of the gateway is returned as it is, unless a replica has failed
+   * before it: that failure stays the outcome. The request for a replica
    * carries the caller's credential; what is kept of the caller is `key`.
    */
   async #picked(caller: Caller, key: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate | Response> {
@@ -319,7 +320,10 @@ export class GatewayTransport {
       signal?.throwIfAborted();
       const nonce = (c.nonce ?? randomNonce)();
       const picked = await fetchReplica(c.baseURL, caller, prefix, nonce, exclude, c.documentFetch ?? ((input, init) => fetch(input, init)), signal);
-      if (picked instanceof Response) return picked;
+      if (picked instanceof Response) {
+        if (failure !== undefined) throw failure;
+        return picked;
+      }
       const replica: Replica = { ...c.policy.resolve(caller.model, new Map([[caller.model, picked.entry]])).replica, host: picked.label };
       const rt = await this.#replica(replica);
       // A replica that another caller's requests verified needs no more.

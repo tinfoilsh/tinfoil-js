@@ -1705,15 +1705,22 @@ describe("GatewayTransport", () => {
       expect(p.g.seen.map((seen) => seen.seal)).toEqual([FIRST]);
     });
 
-    it("returns the gateway's error answer when it has no other replica than one that failed verification", async () => {
-      const p = await picking([FIRST]);
-      p.broken.add(FIRST);
-      p.decline = () => (p.picks.length === 1 ? undefined : new Response("no other replica", { status: 503 }));
-      const res = await p.t.fetch("https://gateway.example/v1/files", { headers: { [MODEL_HEADER]: MODEL } });
-      expect([res.status, await res.text()]).toEqual([503, "no other replica"]);
-      // The replica that failed was left out of the second request, and nothing was sealed to it.
-      expect(p.picks.map((pick) => pick.exclude)).toEqual([null, FIRST]);
-      expect(p.g.seen).toEqual([]);
+    it("fails with the verification error of a replica, not with the gateway's error answer to the request for another", async () => {
+      const calls: [string, (p: Awaited<ReturnType<typeof picking>>) => Promise<unknown>][] = [
+        ["a request", (p) => p.t.fetch("https://gateway.example/v1/files", { headers: { [MODEL_HEADER]: MODEL } })],
+        ["a verification that no request started", (p) => p.t.ensureVerified(MODEL)],
+      ];
+      for (const [what, call] of calls) {
+        const p = await picking([FIRST]);
+        p.broken.add(FIRST);
+        p.decline = () => (p.picks.length === 1 ? undefined : new Response("no other replica", { status: 503 }));
+        const failed = call(p);
+        await expect(failed, what).rejects.toBeInstanceOf(AttestationError);
+        await expect(failed, what).rejects.toThrow(new RegExp(`the document of ${FIRST} fails verification`));
+        // The replica that failed was left out of the second request, and nothing was sealed to it.
+        expect(p.picks.map((pick) => pick.exclude), what).toEqual([null, FIRST]);
+        expect(p.g.seen, what).toEqual([]);
+      }
     });
 
     it("refuses a request that names no model before the gateway is asked anything", async () => {
