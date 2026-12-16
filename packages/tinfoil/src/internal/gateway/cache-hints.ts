@@ -1,18 +1,25 @@
 /**
- * What a request's cache prefix is the HMAC of. A prefix covers what the
- * model router keys a request on, under the router's bounds, so that a
- * gateway keeps together the requests that a router keeps together: the
- * `prompt_cache_key`, and the tools, the system message and the first user
- * message within one window between the three. As with the router, only a
- * prompt of at least {@link MIN_PREFIX_PROMPT_BYTES}, or a request with a
- * `prompt_cache_key`, has one.
+ * The cache hints of a request: what tells a gateway which requests share a
+ * prompt prefix without telling it what they say. A hint is a keyed hash,
+ * under a key that is derived from the request's root secret, of one thing
+ * that the model router keys a request on: the cache partition, the
+ * `prompt_cache_key`, the tools, the system message, and the first user
+ * message, within a budget and whole. Each field has a budget of its own.
+ * The size of the body comes with them.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
-import { stringEnd, type Member } from "../cachesecret.js";
+import { toHex } from "@tinfoilsh/verifier";
+import { derive, stringEnd, type Member } from "../cachesecret.js";
 
-export const PREFIX_WINDOW_BYTES = 1024;
-export const MIN_PREFIX_PROMPT_BYTES = 4096;
+export const CACHE_HINTS_HEADER = "X-Tinfoil-Cache-Hints";
+/** What leads the size of the body, the header's last member. */
+export const SIZE_MEMBER = "; n=";
+/** How much of the tools, of the system message and of the first user message a hint covers, each for itself. */
+export const FIELD_BUDGET_BYTES = 1024;
+const HINTS_VERSION = "v=1";
+const HINTS_INFO = "tinfoil/client-cache-hints/v1";
+const TOKEN_BYTES = 16;
 const PROMPT_CACHE_KEY_FIELD = "prompt_cache_key";
 const CHAT_COMPLETIONS_PATH = "/chat/completions";
 const COMPLETIONS_PATH = "/completions";
@@ -26,7 +33,7 @@ const NUMBER_CHARS = "0123456789+-.eE";
 
 const utf8 = new TextEncoder();
 
-/** A number as the body writes it, so that a prefix doesn't depend on how a runtime prints one. */
+/** A number as the body writes it, so that a hint doesn't depend on how a runtime prints one. */
 class NumberToken {
   constructor(readonly text: string) {}
 }
@@ -35,13 +42,14 @@ class NumberToken {
 type Value = string | boolean | null | NumberToken | Value[] | Map<string, Value>;
 
 /**
- * The bytes that the cache prefix of a request to `path` is the HMAC of, and
- * undefined for a request that carries no prefix. `text` is the body, one
- * JSON object, and `members` its members.
+ * The value of the cache hints header of a request to `path` under the root
+ * secret `root`. `text` is the body, one JSON object, with `members`, and
+ * `size` the number of bytes of the body as the caller gave it. A hint is
+ * left out when the body has nothing for it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
-export function prefixInput(path: string, text: string, members: readonly Member[]): Uint8Array<ArrayBuffer> | undefined {
+export async function cacheHints(root: string, path: string, text: string, members: readonly Member[], size: number): Promise<string> {
   const value = (name: string): Value => {
     // The last of a repeated member counts, as a decoder that fills a map has it.
     for (let index = members.length - 1; index >= 0; index--) {
@@ -51,44 +59,46 @@ export function prefixInput(path: string, text: string, members: readonly Member
     return null;
   };
   const key = value(PROMPT_CACHE_KEY_FIELD);
-  const promptCacheKey = typeof key === "string" ? key : "";
-  const tools = value("tools");
   let system: Value = null;
   let user: Value = null;
-  const prompt: Value[] = [tools];
   if (path.endsWith(CHAT_COMPLETIONS_PATH)) {
     const messages = value("messages");
     if (Array.isArray(messages)) {
       system = firstMessageContent(messages, SYSTEM_ROLES);
       user = firstMessageContent(messages, USER_ROLES);
     }
-    prompt.push(messageContents(messages));
   } else if (path.endsWith(COMPLETIONS_PATH)) {
     user = value("prompt");
-    prompt.push(user);
   } else if (path.endsWith(RESPONSES_PATH)) {
     system = value("instructions");
     const input = value("input");
     if (typeof input === "string") user = input;
-    else if (Array.isArray(input)) user = firstMessageContent(input, USER_ROLES);
-    prompt.push(system, messageContents(input));
+    else if (Array.isArray(input)) {
+      user = firstMessageContent(input, USER_ROLES);
+      system ??= firstMessageContent(input, SYSTEM_ROLES);
+    }
   }
-  const covered = tools !== null || system !== null || user !== null;
-  if (promptCacheKey === "" && !(covered && stringBytes(prompt, MIN_PREFIX_PROMPT_BYTES) >= MIN_PREFIX_PROMPT_BYTES)) return undefined;
-  const parts = [lengthPrefixed(utf8.encode(promptCacheKey))];
-  let budget = PREFIX_WINDOW_BYTES;
-  for (const field of [tools, system, user]) {
-    const flat = flatten(field, budget);
-    budget -= flat.length;
-    parts.push(lengthPrefixed(flat));
+  const hmacKey = await crypto.subtle.importKey("raw", await derive(root, HINTS_INFO), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const token = async (name: string, input: Uint8Array): Promise<string> => {
+    // The member's letter, a zero byte, and the input.
+    const data = new Uint8Array(new ArrayBuffer(name.length + 1 + input.length));
+    data.set(utf8.encode(name));
+    data.set(input, name.length + 1);
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", hmacKey, data));
+    return `; ${name}=${toHex(mac.subarray(0, TOKEN_BYTES))}`;
+  };
+  let hints = HINTS_VERSION + (await token("p", new Uint8Array()));
+  const fields: [string, Uint8Array][] = [
+    ["k", utf8.encode(typeof key === "string" ? key : "")],
+    ["t", flatten(value("tools"), FIELD_BUDGET_BYTES)],
+    ["s", flatten(system, FIELD_BUDGET_BYTES)],
+    ["u", flatten(user, FIELD_BUDGET_BYTES)],
+    ["c", flatten(user, Infinity)],
+  ];
+  for (const [name, input] of fields) {
+    if (input.length > 0) hints += await token(name, input);
   }
-  const input = new Uint8Array(new ArrayBuffer(parts.reduce((total, part) => total + part.length, 0)));
-  let at = 0;
-  for (const part of parts) {
-    input.set(part, at);
-    at += part.length;
-  }
-  return input;
+  return `${hints}${SIZE_MEMBER}${size}`;
 }
 
 /**
@@ -154,51 +164,23 @@ function firstMessageContent(messages: readonly Value[], roles: readonly string[
   return null;
 }
 
-/** What a prompt's size measures of `messages`: the content of each message of a list, and any other value as it is. */
-function messageContents(messages: Value): Value {
-  if (!Array.isArray(messages)) return messages;
-  return messages.map((message) => (message instanceof Map ? (message.get("content") ?? null) : null));
-}
-
-/**
- * The bytes of the strings reachable from `value`, counted up to `limit`:
- * the count stops there, since only whether a prompt reaches the floor
- * matters. Member names, numbers, booleans and nulls count nothing.
- */
-function stringBytes(value: Value, limit: number): number {
-  let total = 0;
-  const pending: Value[] = [value];
-  while (pending.length > 0 && total < limit) {
-    const next = pending.pop()!;
-    if (typeof next === "string") {
-      // A string of that many UTF-16 units encodes to at least as many bytes.
-      total += next.length >= limit - total ? limit - total : utf8.encode(next).length;
-    } else if (Array.isArray(next)) {
-      for (const element of next) pending.push(element);
-    } else if (next instanceof Map) {
-      for (const member of next.values()) pending.push(member);
-    }
-  }
-  return total;
-}
-
 /**
  * Renders a decoded JSON value into at most `budget` bytes that depend on
  * nothing but the value: object members in the byte order of their names,
- * and every name and scalar behind its length, so that no boundary can
- * shift. A number is its token in the body. A missing value renders as
- * nothing. A frame is cut so that it ends within the budget, and its length
- * is that of the bytes kept: what lies past the budget changes nothing, so
- * a prompt that grows keeps its prefix.
+ * and every name and scalar behind its length, as a big-endian 32-bit
+ * integer, so that no boundary can shift. A number is its token in the
+ * body. A missing value renders as nothing. A frame is cut so that it ends
+ * within the budget, and its length is that of the bytes kept: what lies
+ * past the budget changes nothing, so a prompt that grows keeps its hint.
  */
 function flatten(value: Value, budget: number): Uint8Array {
-  const out = new Uint8Array(Math.max(budget, 0));
-  const view = new DataView(out.buffer);
+  const frames: Uint8Array[] = [];
   let length = 0;
   const frame = (content: Uint8Array): void => {
     const kept = content.subarray(0, budget - length - LENGTH_BYTES);
-    view.setUint32(length, kept.length, false);
-    out.set(kept, length + LENGTH_BYTES);
+    const size = new Uint8Array(LENGTH_BYTES);
+    new DataView(size.buffer).setUint32(0, kept.length, false);
+    frames.push(size, kept);
     length += LENGTH_BYTES + kept.length;
   };
   // Each level lists what is left to render: an array's elements, or an object's names and values in turn.
@@ -219,7 +201,13 @@ function flatten(value: Value, budget: number): Uint8Array {
     else if (Array.isArray(item)) levels.push({ items: item, next: 0 });
     else if (item instanceof Map) levels.push({ items: namesAndValues(item), next: 0 });
   }
-  return out.subarray(0, length);
+  const out = new Uint8Array(length);
+  let at = 0;
+  for (const part of frames) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
 }
 
 /** An object's members in the ascending byte order of their names, as each name followed by its value. */
@@ -235,12 +223,4 @@ function compareBytes(a: Uint8Array, b: Uint8Array): number {
     if (a[index] !== b[index]) return a[index]! - b[index]!;
   }
   return a.length - b.length;
-}
-
-/** `content` behind its length as a big-endian 32-bit integer. */
-function lengthPrefixed(content: Uint8Array): Uint8Array {
-  const out = new Uint8Array(LENGTH_BYTES + content.length);
-  new DataView(out.buffer).setUint32(0, content.length, false);
-  out.set(content, LENGTH_BYTES);
-  return out;
 }

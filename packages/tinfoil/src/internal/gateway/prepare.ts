@@ -3,31 +3,22 @@
  * in a header the gateway reads, taken from a JSON body's `model` field or a
  * multipart upload's `model` part when the caller didn't set the header; and
  * for the endpoints that prefix-cache, the cache scope. The scope is derived
- * client side, since no router sits between a gateway client and the
- * engine: the secret never leaves the client. The engine gets a salt
- * derived from it, and the gateway gets a cache prefix keyed on it over
- * what the model router keys a request on, which keeps a conversation on
- * the same replica.
+ * client side from a root secret that never leaves the client: the body
+ * gets the secret and the salt derived from it, as on the router route, and
+ * the gateway gets the cache hints, keyed on it over what the model router
+ * keys a request on, which let it keep a conversation on one replica.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
 import { ConfigurationError } from "../../errors.js";
 import { readAll } from "../body.js";
-import { appendMember, objectMembers, pathEligible, removeMember, replaceMember, USER_CACHE_SECRET_FIELD, type Member } from "../cachesecret.js";
+import { CACHE_SALT_FIELD, objectMembers, pathEligible, scopeCache, USER_CACHE_SECRET_FIELD, type Member } from "../cachesecret.js";
 import type { RequestShape } from "../transport/transport.js";
-import { prefixInput } from "./cache-prefix.js";
+import { CACHE_HINTS_HEADER, cacheHints } from "./cache-hints.js";
 
 export const MODEL_HEADER = "X-Tinfoil-Model";
-export const CACHE_PREFIX_HEADER = "X-Tinfoil-Cache-Prefix";
-export const CACHE_SALT_FIELD = "cache_salt";
 /** The most of a JSON body or a multipart upload that is read to route it. */
 export const MAX_BODY_BYTES = 64 << 20;
-const CACHE_SALT_DOMAIN_TAG = "tinfoil/client-cache-salt/v2";
-const CACHE_ROUTE_DOMAIN_TAG = "tinfoil/client-cache-route/v3";
-const ACCESS_TOKEN_PARTS = 3;
-const ACCESS_TOKEN_TYPE = "at+jwt";
-const MEDIA_TYPE_PREFIX = "application/";
-const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 /** A request's body as the gateway transport sends it: the caller's, or the bytes it read and may send again. */
 export type PreparedBody = BodyInit | null | undefined;
@@ -42,7 +33,8 @@ export interface Prepared {
 /**
  * The headers and body to send: a JSON body with the model header set from
  * its `model` field and, on a prefix-caching endpoint, its cache scope
- * applied; a multipart upload with the model header set from its `model`
+ * under `secret` set in it, and the cache hints header set, which replaces
+ * a caller's; a multipart upload with the model header set from its `model`
  * part. A JSON object body that repeats its `model`, `user_cache_secret`
  * or `cache_salt` member is refused, since a server could read a different
  * repeat from the one that the client routed on, whether or not the caller
@@ -83,55 +75,10 @@ export async function prepare(shape: RequestShape, headers: Headers, body: Prepa
     const value = model === undefined ? undefined : (JSON.parse(text.slice(model.valueStart, model.valueEnd)) as unknown);
     if (typeof value === "string" && value !== "") headers.set(MODEL_HEADER, value);
   }
-  if (scoped) text = await scope(headers, shape.url.pathname, text, members, secret);
-  return { headers, body: text, replayable: true };
-}
-
-/**
- * Applies the cache scope to a JSON-object body: the per-request secret, or
- * else the client's, becomes a `cache_salt` member, replacing the secret
- * member and any `cache_salt` the caller wrote, and a request to `path`
- * that the model router would key gets the cache-prefix header, which any
- * other loses. With no secret, the body passes unchanged. A body carrying
- * either member more than once is refused, so no copy of the secret can
- * slip past the replacement.
- *
- * @experimental The gateway route is new; this API may change without a major version.
- */
-export async function scopeCache(headers: Headers, path: string, text: string, clientSecret: string): Promise<string> {
-  const members = objectMembers(text);
-  if (members === null) return text;
-  return scope(headers, path, text, members, clientSecret);
-}
-
-/** {@link scopeCache} over `members`, the body's members already parsed, so a body is scanned once. */
-async function scope(headers: Headers, path: string, text: string, members: readonly Member[], clientSecret: string): Promise<string> {
-  refuseRepeatedMembers(members, [USER_CACHE_SECRET_FIELD, CACHE_SALT_FIELD]);
-  const secretMember = members.find((m) => m.key === USER_CACHE_SECRET_FIELD);
-  let secret = "";
-  if (secretMember !== undefined) {
-    const value = JSON.parse(text.slice(secretMember.valueStart, secretMember.valueEnd)) as unknown;
-    if (typeof value === "string") secret = value;
-  }
-  if (secret === "") secret = clientSecret;
-  if (secret === "") return text;
-  const identity = cacheIdentity(bearerCredential(headers.get("authorization") ?? ""));
-  const salt = await hkdf(secret, identity, CACHE_SALT_DOMAIN_TAG);
-  headers.delete(CACHE_PREFIX_HEADER);
-  const input = prefixInput(path, text, members);
-  if (input !== undefined) {
-    const key = await hkdf(secret, identity, CACHE_ROUTE_DOMAIN_TAG);
-    headers.set(CACHE_PREFIX_HEADER, await hmacHex(key, input));
-  }
-  let out = text;
-  let remaining = members;
-  if (secretMember !== undefined) {
-    out = removeMember(out, members, secretMember);
-    remaining = objectMembers(out) ?? [];
-  }
-  const saltJSON = JSON.stringify(base64url(salt));
-  const existing = remaining.find((m) => m.key === CACHE_SALT_FIELD);
-  return existing === undefined ? appendMember(out, remaining, CACHE_SALT_FIELD, saltJSON) : replaceMember(out, existing, saltJSON);
+  const scope = scoped ? await scopeCache(text, secret, members) : null;
+  if (scope === null) return { headers, body: text, replayable: true };
+  headers.set(CACHE_HINTS_HEADER, await cacheHints(scope.root, shape.url.pathname, text, members, bytes.length));
+  return { headers, body: scope.text, replayable: true };
 }
 
 /** Throws a {@link ConfigurationError} that names each of `keys` that appears more than once among `members`. */
@@ -140,82 +87,6 @@ function refuseRepeatedMembers(members: readonly Member[], keys: readonly string
   if (repeated.length === 0) return;
   const names = repeated.map((key) => `"${key}"`).join(", ");
   throw new ConfigurationError(`request body repeats the ${names} member${repeated.length > 1 ? "s" : ""}`);
-}
-
-/**
- * The credential of a Bearer authorization, whose scheme is case-insensitive, and "" for any other scheme.
- *
- * @experimental The gateway route is new; this API may change without a major version.
- */
-export function bearerCredential(authorization: string): string {
-  const trimmed = authorization.trim();
-  const space = trimmed.indexOf(" ");
-  if (space < 0) return "";
-  if (trimmed.slice(0, space).toLowerCase() !== "bearer") return "";
-  return trimmed.slice(space + 1).trim();
-}
-
-/**
- * Whom a cache scope belongs to: the subject of `credential` when it is an
- * access token, so that a caller keeps its cache salt and prefix when its
- * token is renewed, and `credential` itself otherwise. An access token has
- * three parts in unpadded base64url: a JSON object whose `typ` is `at+jwt`,
- * in any case and with or without a leading `application/`, a JSON object
- * whose `sub` is a non-empty string, and at least one byte. Nothing in the
- * token is verified and the subject authorizes nothing: the replica
- * verifies the token before it serves the request.
- */
-function cacheIdentity(credential: string): string {
-  const parts = credential.split(".");
-  if (parts.length !== ACCESS_TOKEN_PARTS) return credential;
-  const [header, payload, signature] = parts as [string, string, string];
-  if (base64urlBytes(signature) === undefined) return credential;
-  const type = jsonObject(header)?.typ;
-  if (typeof type !== "string") return credential;
-  const lower = type.toLowerCase();
-  if ((lower.startsWith(MEDIA_TYPE_PREFIX) ? lower.slice(MEDIA_TYPE_PREFIX.length) : lower) !== ACCESS_TOKEN_TYPE) return credential;
-  const subject = jsonObject(payload)?.sub;
-  return typeof subject === "string" && subject !== "" ? subject : credential;
-}
-
-/** The bytes that `text` is the unpadded base64url encoding of, at least one, and undefined for any other text. */
-function base64urlBytes(text: string): Uint8Array<ArrayBuffer> | undefined {
-  if (!BASE64URL.test(text)) return undefined;
-  try {
-    return Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-  } catch {
-    return undefined;
-  }
-}
-
-/** The JSON object that `text` is the unpadded base64url encoding of, and undefined for any other text. */
-function jsonObject(text: string): Record<string, unknown> | undefined {
-  const bytes = base64urlBytes(text);
-  if (bytes === undefined) return undefined;
-  try {
-    // A byte order mark stays in the text, where it is not JSON.
-    const value = JSON.parse(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes)) as unknown;
-    return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function hkdf(secret: string, salt: string, info: string): Promise<Uint8Array<ArrayBuffer>> {
-  const utf8 = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", utf8.encode(secret), "HKDF", false, ["deriveBits"]);
-  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: utf8.encode(salt), info: utf8.encode(info) }, key, 256));
-}
-
-async function hmacHex(key: Uint8Array<ArrayBuffer>, data: Uint8Array<ArrayBuffer>): Promise<string> {
-  const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return Array.from(new Uint8Array(await crypto.subtle.sign("HMAC", k, data)), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function base64url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /** A multipart upload's model header from its `model` part, which must be exactly one non-empty field. */

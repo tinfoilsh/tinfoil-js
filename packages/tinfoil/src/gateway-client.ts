@@ -143,9 +143,9 @@ export class GatewayHTTPClient {
   /**
    * The report of a verification valid now of a replica serving `model`,
    * verifying replicas only if needed. Without a `catalog`, the replica is
-   * one that the gateway names for a caller without a credential, since no
-   * request carries one here: the gateway is asked for it when the client
-   * knows none.
+   * the one that the client remembers for the model alone: the gateway is
+   * asked for it, without a credential, since no request carries one here,
+   * when the client remembers none.
    */
   ensureVerified(model: string, options?: CallOptions): Promise<VerificationReport> {
     return this.#transport.ensureVerified(model, options?.signal);

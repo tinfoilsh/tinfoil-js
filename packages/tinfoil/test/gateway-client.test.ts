@@ -1,9 +1,10 @@
 /**
  * The gateway clients end to end against the local EHBP server standing in
  * for the gateway: option checks and a factory without network I/O, a
- * model's first replica picked by the gateway or among a catalog's, requests
- * sealed to the verified replica with the cache scope applied, the replica
- * listing, and the OpenAI client over it.
+ * replica picked by the gateway or taken from a catalog, requests sealed to
+ * the verified replica with the cache scope and hints applied, the replica
+ * that a conversation is kept on, the replica listing, and the OpenAI client
+ * over it.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AttestationError, ConfigurationError, findTinfoilError, NetworkError, TinfoilError } from "../src/errors.js";
@@ -19,6 +20,7 @@ import { recordingFetch } from "./helpers/network.js";
 import { expectWithOptionsRefusesTransportOptions } from "./helpers/transport-options.js";
 import { openAIOver } from "./helpers/openai.js";
 import { verifiedReport } from "./helpers/report.js";
+import { sentFor } from "./helpers/cache-scope.js";
 
 const GATEWAY_URL = "https://gateway.example/";
 /** Where an OpenAI client over the gateway sends its requests: the default API path under the gateway's URL. */
@@ -205,9 +207,9 @@ describe("GatewayHTTPClient", () => {
     const res = await client.fetch(`${API_URL}chat/completions`, { method: "POST", body, headers: { "content-type": "application/json", "x-raw": "1", authorization: "Bearer k" } });
     expect(res.status).toBe(200);
     const received = await res.text();
-    expect(received.startsWith(body.slice(0, -1))).toBe(true);
-    expect(JSON.parse(received)).toMatchObject({ model: "test-model", seed: expect.anything(), cache_salt: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
-    expect(received).not.toContain("user_cache_secret");
+    // The body carries the two values derived from the client's secret, behind the caller's own bytes.
+    const scope = await sentFor("resolved-secret");
+    expect(received).toBe(`${body.slice(0, -1)},"user_cache_secret":"${scope.user_cache_secret}","cache_salt":"${scope.cache_salt}"}`);
     // One request for a replica, whose answer carries the replica's attestation: nothing more is fetched to verify it.
     expect(s.calls).toHaveLength(1);
     expect(s.calls[0]).toMatch(/^https:\/\/gateway\.example\/replica-attestation\?nonce=[0-9a-f]{64}$/);
@@ -216,11 +218,17 @@ describe("GatewayHTTPClient", () => {
     expect(last.headers["x-tinfoil-enclave-url"]).toBe("https://replica-a.example");
     expect(last.headers["x-tinfoil-seal"]).toBe("replica-a.example");
     expect(last.headers["x-tinfoil-model"]).toBe("test-model");
-    expect(last.headers["x-tinfoil-cache-prefix"]).toMatch(/^[0-9a-f]{64}$/);
-    // The gateway was asked with the model, the credential and the prefix of the request, and the SDK's identity.
+    // The hints: the partition, the prompt_cache_key and the first user message, and the size of the body as the caller gave it.
+    const hints = String(last.headers["x-tinfoil-cache-hints"]);
+    expect(hints).toMatch(new RegExp(`^v=1; p=[0-9a-f]{32}; k=[0-9a-f]{32}; u=[0-9a-f]{32}; c=[0-9a-f]{32}; n=${body.length}$`));
+    // The gateway was asked with the model, the credential and the hints of the request, and the SDK's identity.
     const asked = gateway.seen[gateway.seen.length - 2]!;
     expect(asked.path).toMatch(/^\/replica-attestation\?/);
-    expect(asked.headers).toMatchObject({ "x-tinfoil-model": "test-model", authorization: "Bearer k", "x-tinfoil-cache-prefix": last.headers["x-tinfoil-cache-prefix"], "tinfoil-sdk": "tinfoil-js" });
+    expect(asked.headers).toMatchObject({ "x-tinfoil-model": "test-model", authorization: "Bearer k", "x-tinfoil-cache-hints": hints, "tinfoil-sdk": "tinfoil-js" });
+    // No header of either request holds the secret or a value that the body carries for it.
+    for (const sent of [last, asked]) {
+      for (const kept of ["resolved-secret", ...Object.values(scope)]) expect(JSON.stringify(sent.headers)).not.toContain(kept);
+    }
     const current = client.replicas();
     expect(current).toHaveLength(1);
     expect(current[0]).toMatchObject({ host: "replica-a.example", reference: "tinfoilsh/test", pinnedModel: "test-model", models: ["test-model"] });
@@ -228,16 +236,24 @@ describe("GatewayHTTPClient", () => {
     expect(current[0]!.current?.toJSON()).toEqual(current[0]!.lastAttempt.report!.toJSON());
     expect(current[0]!.current?.toJSON().metadata.host).toBe(current[0]!.host);
     expect((await client.ensureVerified("test-model")).verifiedFacts?.hpkePublicKey).toBe(gateway.publicKeyHex);
-    // A verification that no request started asks without a credential or a prefix, and finds the replica already verified.
+    // A verification that no request started asks without a credential or hints, and finds the replica already verified.
     expect(picksIn(s.calls)).toHaveLength(2);
     const unprompted = gateway.seen[gateway.seen.length - 1]!;
     expect(unprompted.headers["x-tinfoil-model"]).toBe("test-model");
     expect(unprompted.headers).not.toHaveProperty("authorization");
-    expect(unprompted.headers).not.toHaveProperty("x-tinfoil-cache-prefix");
+    expect(unprompted.headers).not.toHaveProperty("x-tinfoil-cache-hints");
     expect(relayedIn(s.calls)).toEqual([]);
-    // A later request of the same caller is sealed to its replica without asking again.
-    await client.fetch(`${API_URL}chat/completions`, { method: "POST", body, headers: { "content-type": "application/json", "x-raw": "1", authorization: "Bearer k" } });
+    // A later turn of the conversation has the same hints and a larger body: it is sealed to the remembered replica
+    // without asking again, under any credential.
+    const later = body.replace('"hi"}', '"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"and then?"}');
+    await client.fetch(`${API_URL}chat/completions`, { method: "POST", body: later, headers: { "content-type": "application/json", "x-raw": "1", authorization: "Bearer other" } });
     expect(picksIn(s.calls)).toHaveLength(2);
+    const turn = gateway.seen[gateway.seen.length - 1]!;
+    expect([turn.sealed, turn.headers["x-tinfoil-seal"], turn.headers["x-tinfoil-cache-hints"]]).toEqual([true, "replica-a.example", hints.replace(`n=${body.length}`, `n=${later.length}`)]);
+    // Another first user message has other hints, and so asks the gateway for its replica.
+    await client.fetch(`${API_URL}chat/completions`, { method: "POST", body: body.replace('"hi"', '"bye"'), headers: { "content-type": "application/json", "x-raw": "1", authorization: "Bearer k" } });
+    expect(picksIn(s.calls)).toHaveLength(3);
+    expect(gateway.seen[gateway.seen.length - 2]!.headers["x-tinfoil-cache-hints"]).not.toBe(hints);
     // Verifying the replica again fetches its document through the gateway's relay, with its label.
     await client.reverify("test-model");
     expect(relayedIn(s.calls)).toHaveLength(1);
@@ -483,7 +499,7 @@ describe("GatewayHTTPClient asked for the model list", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(MODEL_LIST);
     expect(net.sent.map((request) => [request.method, request.url, request.headers.get("authorization")])).toEqual([["GET", `${API_URL}models`, "Bearer k"]]);
-    for (const header of ["x-tinfoil-seal", "x-tinfoil-model", "x-tinfoil-cache-prefix", "x-tinfoil-enclave-url"]) expect(net.sent[0]!.headers.has(header), header).toBe(false);
+    for (const header of ["x-tinfoil-seal", "x-tinfoil-model", "x-tinfoil-cache-hints", "x-tinfoil-enclave-url"]) expect(net.sent[0]!.headers.has(header), header).toBe(false);
     expect(gateway.seen[gateway.seen.length - 1]).toMatchObject({ path: "/v1/models", sealed: false });
     // An OpenAI client lists the gateway's models through the same request, under its API path.
     const ai = new OpenAIClient(client, { apiKey: "k" });
@@ -587,6 +603,47 @@ describe("a seal redirect that arrives while the body is still being sent", () =
   });
 });
 
+describe("a seal redirect of a conversation", () => {
+  it("replaces the replica that the client remembers for it, which its later turns are sealed to", async () => {
+    let moving = true;
+    const sealedTo: string[] = [];
+    const moved = await startEhbpServer(
+      (seen) => (seen.path.startsWith("/replica-attestation?") ? pickReplica(seen) : { headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([1]) }),
+      undefined,
+      (headers) => {
+        const seal = headers["x-tinfoil-seal"];
+        if (typeof seal !== "string") return undefined;
+        sealedTo.push(seal);
+        return moving && seal === "replica-a.example" ? { status: 412, headers: { "x-tinfoil-seal": "replica-b.example" } } : undefined;
+      },
+    );
+    try {
+      const calls: string[] = [];
+      const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { documentFetch: toLocal(calls, moved), sleep: async () => {}, ehbp: { fetch: toLocal(undefined, moved) }, verifier: verifier(moved.publicKeyHex) });
+      const turn = async (messages: string): Promise<void> => {
+        const res = await client.fetch(`${API_URL}chat/completions`, { method: "POST", body: `{"model":"test-model","messages":[${messages}]}`, headers: { "content-type": "application/json" } });
+        expect(res.status).toBe(200);
+      };
+      const first = '{"role":"user","content":"hi"}';
+      await turn(first);
+      // The gateway picked one replica and moved the request to another, which was verified through the relay.
+      expect(sealedTo).toEqual(["replica-a.example", "replica-b.example"]);
+      expect(relayedIn(calls).map((call) => new URL(call).searchParams.get("enclave"))).toEqual(["replica-b.example"]);
+      // The conversation's later turns go to the replica that it was moved to, with no request for a replica.
+      moving = false;
+      await turn(`${first},{"role":"assistant","content":"hello"},{"role":"user","content":"and then?"}`);
+      expect(sealedTo).toEqual(["replica-a.example", "replica-b.example", "replica-b.example"]);
+      expect(picksIn(calls)).toHaveLength(1);
+      // Another conversation asks the gateway, and is sealed to the replica that it picks.
+      await turn('{"role":"user","content":"bye"}');
+      expect(sealedTo[sealedTo.length - 1]).toBe("replica-a.example");
+      expect(picksIn(calls)).toHaveLength(2);
+    } finally {
+      await moved.close();
+    }
+  });
+});
+
 describe("OpenAIClient<GatewayHTTPClient>", () => {
   it("backs an OpenAI client on the gateway URL with the option's secret", async () => {
     const ai = await openAIOver(createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL, userCacheSecret: "option-secret" }, { ...seams({ resolveSecret: undefined }), verifier: verifier(gateway.publicKeyHex) }), { apiKey: "k" });
@@ -598,9 +655,7 @@ describe("OpenAIClient<GatewayHTTPClient>", () => {
     const last = gateway.seen[gateway.seen.length - 1]!;
     expect(last.path).toBe("/v1/chat/completions");
     expect(last.headers.authorization).toBe("Bearer k");
-    const sent = JSON.parse(new TextDecoder().decode(last.body)) as Record<string, unknown>;
-    expect(sent.cache_salt).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(sent.user_cache_secret).toBeUndefined();
+    expect(JSON.parse(new TextDecoder().decode(last.body))).toMatchObject(await sentFor("option-secret"));
     expect(() => new OpenAIClient(Symbol("x") as never)).toThrow(ConfigurationError);
     expectWithOptionsRefusesTransportOptions(ai);
     // The API path joins under the gateway's URL, as under an EHBP proxy.

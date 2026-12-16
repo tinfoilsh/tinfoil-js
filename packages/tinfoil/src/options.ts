@@ -583,12 +583,12 @@ export interface GatewayOptions {
   readonly url?: string;
   /**
    * When set, read on every request, and must return an immutable catalog:
-   * the client picks each request's replica among the hosts that it lists,
-   * whatever the request's credential. With undefined the gateway picks.
-   * The client asks it for a replica, which comes with its attestation, when
-   * it knows none for a request's model and `Authorization` header, verifies
-   * the replica before it seals anything to it, and then uses the replicas
-   * that the gateway names.
+   * a request that the client remembers no replica for takes the first of
+   * the hosts that the catalog lists for its model, in the catalog's order,
+   * that verifies. With undefined the gateway picks. The client asks it for
+   * a replica, which comes with its attestation, when it remembers none for
+   * a request's model and cache hints, and verifies the replica before it
+   * seals anything to it.
    */
   readonly catalog?: () => Catalog;
   /**

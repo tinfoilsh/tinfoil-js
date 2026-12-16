@@ -3,13 +3,15 @@
  * verified replica of the model it names. The gateway sees the method, URL
  * and headers and forwards the sealed body to the replica named in the
  * enclave header; a replica is verified, through the gateway, before
- * anything is sealed to it. The gateway picks the replica of a caller that
- * knows none, and answers with the replica's attestation; with a caller's
- * catalog the transport picks among the hosts that it lists. Cache prefixes
- * keep a conversation on the same replica across requests, and a gateway
- * that routes a request elsewhere answers 412 naming the replica it chose,
- * which the request follows after verifying it. A request for the model
- * list is the one request that involves no replica: the gateway answers it.
+ * anything is sealed to it. The transport remembers one replica for each
+ * model and cache hints, which keeps a conversation on the same replica
+ * across requests. For a request that it remembers none for, the gateway
+ * picks the replica, and answers with the replica's attestation; with a
+ * caller's catalog the transport takes the first of the hosts that it lists.
+ * A gateway that routes a request elsewhere answers 412 naming the replica
+ * it chose, which the request follows after verifying it and remembers in
+ * place of the other. A request for the model list is the one request that
+ * involves no replica: the gateway answers it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -23,11 +25,11 @@ import { withEnclaveURL } from "../transport/header.js";
 import { withReplay } from "../transport/replay.js";
 import { isKeyRejection, KeyedTransport, optionsOf, shapeOf, type RequestShape } from "../transport/transport.js";
 import { GatewayPolicy, replicaKey, replicaPin, type Replica } from "./policy.js";
-import { CACHE_PREFIX_HEADER, MODEL_HEADER, prepare } from "./prepare.js";
-import { AUTHORIZATION_HEADER, callerKey, fetchReplica, MAX_PICK_ATTEMPTS, MAX_REPLICAS, refusalError, Routes, SEAL_HEADER, type Caller } from "./routed.js";
+import { CACHE_HINTS_HEADER } from "./cache-hints.js";
+import { MODEL_HEADER, prepare } from "./prepare.js";
+import { AUTHORIZATION_HEADER, fetchReplica, MAX_PICK_ATTEMPTS, MAX_REMEMBERED, MAX_REPLICAS, memoryKey, refusalError, SEAL_HEADER, type Caller } from "./routed.js";
 
 export const MAX_SEAL_REDIRECTS = 3;
-export const MAX_REROUTED = 1024;
 /** What the path of a request for the model list ends with. */
 const MODELS_PATH = "/models";
 
@@ -39,9 +41,9 @@ export interface GatewayTransportConfig {
    */
   readonly baseURL: string;
   /**
-   * Read on every request: the transport picks each request's replica among
-   * the hosts that it lists. With undefined the gateway picks: the transport
-   * asks it for a replica when it knows none for a request.
+   * Read on every request: a request that the transport remembers no replica
+   * for takes the first of the hosts that it lists for the model. With
+   * undefined the gateway picks: the transport asks it for a replica.
    */
   readonly catalog?: () => Catalog;
   readonly policy: GatewayPolicy;
@@ -70,23 +72,19 @@ interface ReplicaTransport {
 interface Candidate {
   readonly replica: Replica;
   readonly rt: ReplicaTransport;
-  /** What the caller's replicas are kept under, when the gateway picks them; a catalog keeps none for a caller. */
-  readonly key?: string;
 }
 
 /** @experimental The gateway route is new; this API may change without a major version. */
 export class GatewayTransport {
   readonly #config: GatewayTransportConfig;
-  /** What the gateway has named for each caller, by a digest of the caller; unused with a caller's catalog. */
-  readonly #routes = new Routes();
+  /** The replica remembered for each {@link memoryKey}: at most {@link MAX_REMEMBERED}, from the least recently used. */
+  readonly #memory = new Map<string, Replica>();
   /**
    * Each replica's transport while it is being built, then once built: at
    * most {@link MAX_REPLICAS} of them, from the least recently used.
    */
   readonly #pending = new Map<string, Promise<ReplicaTransport>>();
   readonly #replicas = new Map<string, ReplicaTransport>();
-  /** Cache prefix to the host the gateway last routed it to. */
-  #rerouted = new Map<string, string>();
   #closed = false;
   /** Sends a request to a verified replica of the model it names. */
   readonly fetch: Fetch;
@@ -98,10 +96,10 @@ export class GatewayTransport {
 
   /**
    * The report of a valid verification of a replica serving `model`. From a
-   * catalog it tries the model's hosts in a fixed order for the model, so
+   * catalog it tries the model's hosts in the catalog's order, so
    * repeated calls verify the same replica while it stays valid. When the
-   * gateway picks, it takes a replica that the gateway has named for a
-   * caller without a credential, asking for one when it knows none. Stops
+   * gateway picks, it takes the replica remembered for the model alone,
+   * asking for one, without a credential, when it remembers none. Stops
    * once `signal` aborts.
    */
   async ensureVerified(model: string, signal?: AbortSignal): Promise<VerificationReport> {
@@ -145,7 +143,7 @@ export class GatewayTransport {
     if (catalog === undefined) return this.#verifyPicked(model, signal, force);
     const { hosts, replica } = this.#config.policy.resolve(model, catalog());
     let failure: unknown;
-    for (const host of await rank(hosts, model, undefined)) {
+    for (const host of hosts) {
       if (this.#closed) throw closedError();
       signal?.throwIfAborted();
       let rt: ReplicaTransport;
@@ -170,28 +168,27 @@ export class GatewayTransport {
   }
 
   /**
-   * {@link #verifyModel} when the gateway picks. No request means no caller:
-   * the replica is one that the gateway gives a caller without a credential.
-   * As with a catalog, a failure to verify again that keeps a valid
-   * verification is the outcome, and one that discards it moves on to
-   * another replica, which the gateway is asked for. An error answer of the
-   * gateway has no response to be returned as, and is the failure.
+   * {@link #verifyModel} when the gateway picks. No request means no
+   * credential and no cache hints: the replica is the one remembered for
+   * the model alone. As with a catalog, a failure to verify again that keeps
+   * a valid verification is the outcome, and one that discards it moves on
+   * to another replica, which the gateway is asked for. An error answer of
+   * the gateway has no response to be returned as, and is the failure.
    */
   async #verifyPicked(model: string, signal: AbortSignal | undefined, force: boolean): Promise<VerificationReport> {
-    const caller: Caller = { model, authorization: "" };
-    const key = await callerKey(caller);
+    const caller: Caller = { model, authorization: "", hints: "" };
     let failure: unknown;
     for (let attempt = 0; attempt < MAX_PICK_ATTEMPTS; attempt++) {
-      const named = await this.#named(caller, key, "", signal);
-      if (named instanceof Response) throw refusalError(model, named);
-      const { replica, rt } = named;
+      const candidate = await this.#candidate(caller, signal);
+      if (candidate instanceof Response) throw refusalError(model, candidate);
+      const { rt } = candidate;
       if (!force) return rt.keyed.ensureVerified(signal);
       try {
         return await rt.keyed.reverify(signal);
       } catch (err) {
         if (rt.keyed.currentVerification() !== undefined || signal?.aborted) throw err;
         failure = err;
-        this.#routes.forget(key, replica);
+        this.#memory.delete(memoryKey(caller));
       }
     }
     throw failure;
@@ -222,10 +219,8 @@ export class GatewayTransport {
     const original = init?.body !== undefined ? init.body : request?.body;
     const prepared = await prepare(shape, shape.headers, original, this.#config.secret, undefined, signal);
     const model = prepared.headers.get(MODEL_HEADER) ?? "";
-    const caller: Caller = { model, authorization: prepared.headers.get(AUTHORIZATION_HEADER) ?? "" };
-    const prefix = prepared.headers.get(CACHE_PREFIX_HEADER) ?? "";
-    const catalog = this.#config.catalog;
-    const candidate = catalog !== undefined ? await this.#listed(catalog, model, prefix, signal) : await this.#named(caller, await callerKey(caller), prefix, signal);
+    const caller: Caller = { model, authorization: prepared.headers.get(AUTHORIZATION_HEADER) ?? "", hints: prepared.headers.get(CACHE_HINTS_HEADER) ?? "" };
+    const candidate = await this.#candidate(caller, signal);
     // The gateway's refusal to pick a replica is its answer to the request: nothing was verified or sealed.
     if (candidate instanceof Response) return candidate;
     let { replica, rt } = candidate;
@@ -251,67 +246,64 @@ export class GatewayTransport {
         if (signal?.aborted) throw err;
         throw rewrap(err, `following gateway route to enclave ${routed}: ${messageOf(err)}`);
       }
-      this.#remember(prefix, routed);
-      if (candidate.key !== undefined) this.#routes.learn(candidate.key, replica);
+      this.#remember(memoryKey(caller), replica);
     }
   }
 
   /**
-   * A verified replica of `model` for a request with `prefix`, from the
-   * caller's catalog, and its transport: the first of the model's hosts, in
-   * the prefix's order, that verifies.
+   * A verified replica for `caller`'s request and its transport: the replica
+   * remembered for the request while it verifies, and otherwise the one
+   * that the gateway picks, or the error answer that it gives instead, which
+   * is not remembered. With a catalog it is the first that verifies of the
+   * model's hosts, in the catalog's order behind the remembered one, and the
+   * gateway is asked nothing. A request that names no model is a
+   * {@link ConfigurationError} before anything is read or asked.
    */
-  async #listed(catalog: () => Catalog, model: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate> {
-    const { hosts, replica } = this.#config.policy.resolve(model, catalog());
-    let failure: unknown;
-    for (const host of await rank(hosts, prefix, this.#rerouted.get(prefix))) {
-      try {
-        return { replica: { ...replica, host }, rt: await this.#verified({ ...replica, host }, signal) };
-      } catch (err) {
-        failure = err;
-      }
-    }
-    throw failure;
-  }
-
-  /**
-   * A verified replica for `caller`'s request with `prefix`, when the
-   * gateway picks, and its transport: the first that verifies of the
-   * replicas that the gateway has named for the caller, which are kept
-   * under `key`, in the prefix's order, and with none of those the replica
-   * that the gateway picks, or the error answer that it gives instead. A
-   * replica of the caller that no longer verifies is forgotten. A caller
-   * that names no model is a {@link ConfigurationError}, and the gateway is
-   * asked nothing.
-   */
-  async #named(caller: Caller, key: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate | Response> {
+  async #candidate(caller: Caller, signal: AbortSignal | undefined): Promise<Candidate | Response> {
     if (caller.model.trim() === "") throw new ConfigurationError("request names no model");
-    const known = this.#routes.of(key);
-    // Two answers can name one label for different references, so a label can stand for more than one replica.
-    for (const label of await rank([...new Set(known.map((replica) => replica.host))], prefix, this.#rerouted.get(prefix))) {
-      for (const replica of known.filter((r) => r.host === label)) {
+    const key = memoryKey(caller);
+    const remembered = this.#memory.get(key);
+    const catalog = this.#config.catalog;
+    if (catalog !== undefined) {
+      const { hosts, replica } = this.#config.policy.resolve(caller.model, catalog());
+      let failure: unknown;
+      for (const host of new Set(remembered !== undefined && hosts.includes(remembered.host) ? [remembered.host, ...hosts] : hosts)) {
         try {
-          return { replica, rt: await this.#verified(replica, signal), key };
+          const rt = await this.#verified({ ...replica, host }, signal);
+          this.#remember(key, { ...replica, host });
+          return { replica: { ...replica, host }, rt };
         } catch (err) {
-          if (signal?.aborted) throw err;
-          this.#routes.forget(key, replica);
+          failure = err;
         }
       }
+      throw failure;
     }
-    return this.#picked(caller, key, prefix, signal);
+    if (remembered !== undefined) {
+      try {
+        const rt = await this.#verified(remembered, signal);
+        this.#remember(key, remembered);
+        return { replica: remembered, rt };
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        this.#memory.delete(key);
+      }
+    }
+    const picked = await this.#picked(caller, signal);
+    if (!(picked instanceof Response)) this.#remember(key, picked.replica);
+    return picked;
   }
 
   /**
-   * Asks the gateway for a replica for `caller`'s request with `prefix`, and
+   * Asks the gateway for a replica for `caller`'s request, and
    * returns it once its attestation, which comes with the answer, verifies
    * under the policy resolved for the model from what the answer names. A
    * replica that fails is left out of the next answer, up to
    * {@link MAX_PICK_ATTEMPTS} answers, and nothing is sealed to it. An error
    * answer of the gateway is returned as it is, unless a replica has failed
    * before it: that failure stays the outcome. The request for a replica
-   * carries the caller's credential; what is kept of the caller is `key`.
+   * carries the caller's credential, of which nothing is kept.
    */
-  async #picked(caller: Caller, key: string, prefix: string, signal: AbortSignal | undefined): Promise<Candidate | Response> {
+  async #picked(caller: Caller, signal: AbortSignal | undefined): Promise<Candidate | Response> {
     const c = this.#config;
     const exclude: string[] = [];
     let failure: unknown;
@@ -319,14 +311,14 @@ export class GatewayTransport {
       if (this.#closed) throw closedError();
       signal?.throwIfAborted();
       const nonce = (c.nonce ?? randomNonce)();
-      const picked = await fetchReplica(c.baseURL, caller, prefix, nonce, exclude, c.documentFetch ?? ((input, init) => fetch(input, init)), signal);
+      const picked = await fetchReplica(c.baseURL, caller, nonce, exclude, c.documentFetch ?? ((input, init) => fetch(input, init)), signal);
       if (picked instanceof Response) {
         if (failure !== undefined) throw failure;
         return picked;
       }
       const replica: Replica = { ...c.policy.resolve(caller.model, new Map([[caller.model, picked.entry]])).replica, host: picked.label };
       const rt = await this.#replica(replica);
-      // A replica that another caller's requests verified needs no more.
+      // A replica that other requests verified needs no more.
       if (rt.keyed.currentVerification() === undefined) {
         try {
           await rt.keyed.verifyDocument(picked.document, nonce, signal);
@@ -337,8 +329,7 @@ export class GatewayTransport {
           continue;
         }
       }
-      this.#routes.learn(key, replica);
-      return { replica, rt, key };
+      return { replica, rt };
     }
     throw failure;
   }
@@ -380,18 +371,21 @@ export class GatewayTransport {
 
   /**
    * Keeps `rt` as the most recently used replica. Beyond the bound, the
-   * replicas used least recently are given up, for every caller: a later
-   * request for one builds its transport, and so verifies it, again. A
+   * replicas used least recently are given up, with what is remembered of
+   * them: a later request asks for a replica again, and one for a replica
+   * that was given up builds its transport, and so verifies it, again. A
    * transport that is given up holds no connection to close, and a request
    * that is already on it finishes there.
    */
   #keep(key: string, rt: ReplicaTransport): void {
     this.#replicas.delete(key);
     this.#replicas.set(key, rt);
-    for (const [oldest, given] of this.#replicas) {
+    for (const oldest of this.#replicas.keys()) {
       if (this.#replicas.size <= MAX_REPLICAS) break;
       this.#replicas.delete(oldest);
-      this.#routes.giveUp(given.replica);
+      for (const [remembered, replica] of this.#memory) {
+        if (replicaKey(replica) === oldest) this.#memory.delete(remembered);
+      }
     }
   }
 
@@ -414,10 +408,14 @@ export class GatewayTransport {
     return { replica: r, keyed, fetch: replicaChain(keyed.fetch, r.host, c.baseURL), models: new Set() };
   }
 
-  #remember(prefix: string, host: string): void {
-    if (prefix === "") return;
-    if (this.#rerouted.size >= MAX_REROUTED) this.#rerouted = new Map();
-    this.#rerouted.set(prefix, host);
+  /** Remembers `replica` for the requests of `key`, as the entry used most recently; beyond the bound, the entry used least recently is given up. */
+  #remember(key: string, replica: Replica): void {
+    this.#memory.delete(key);
+    this.#memory.set(key, replica);
+    for (const oldest of this.#memory.keys()) {
+      if (this.#memory.size <= MAX_REMEMBERED) break;
+      this.#memory.delete(oldest);
+    }
   }
 }
 
@@ -443,34 +441,6 @@ export function listsModels(request: RequestShape): boolean {
  */
 export function replicaChain(keyed: Fetch, host: string, baseURL: string): Fetch {
   return withReplay(withEnclaveURL(keyed, host, baseURL), isKeyRejection);
-}
-
-/**
- * Orders hosts by rendezvous score for a cache prefix, with `first` moved to the front, or randomly without a prefix.
- *
- * @experimental The gateway route is new; this API may change without a major version.
- */
-export async function rank(hosts: readonly string[], prefix: string, first: string | undefined): Promise<string[]> {
-  const ranked = [...hosts];
-  if (prefix === "") {
-    for (let i = ranked.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [ranked[i], ranked[j]] = [ranked[j]!, ranked[i]!];
-    }
-    return ranked;
-  }
-  const scores = new Map<string, bigint>();
-  for (const host of ranked) {
-    const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${prefix}\0${host}`)));
-    scores.set(host, new DataView(sum.buffer).getBigUint64(0, false));
-  }
-  ranked.sort((a, b) => (scores.get(b)! < scores.get(a)! ? -1 : scores.get(b)! > scores.get(a)! ? 1 : 0));
-  const index = first === undefined ? -1 : ranked.indexOf(first);
-  if (index > 0) {
-    ranked.splice(index, 1);
-    ranked.unshift(first!);
-  }
-  return ranked;
 }
 
 /** `err` as a categorized error with `message`, in the category it already has, or configuration when it has none. */

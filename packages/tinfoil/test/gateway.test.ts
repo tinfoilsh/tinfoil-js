@@ -1,28 +1,28 @@
 /**
  * The gateway internals: catalog parsing, the policy's pin checks and
- * resolution, request preparation (the model header, the cache scope
- * against the specification's vector, uploads), replica ranking, the
- * request for a replica and what a transport keeps of the answers, and the
- * transport's fall-over, rerouting and verification bookkeeping over
+ * resolution, request preparation (the model header, the cache scope and
+ * the cache hints against the specification's vectors, uploads), the
+ * request for a replica and what a transport remembers a replica under, and
+ * the transport's fall-over, rerouting and verification bookkeeping over
  * replicas behind a mocked gateway, which picks them or serves a catalog's.
  */
 import { Identity } from "ehbp";
-import { createHash, createHmac, hkdfSync } from "node:crypto";
+import { createHmac, hkdfSync } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { beforeAll, describe, expect, it } from "vitest";
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
 import { fetchCatalogWith, MAX_CATALOG_BYTES, parseCatalog } from "../src/internal/gateway/catalog.js";
 import { GatewayPolicy, replicaPin } from "../src/internal/gateway/policy.js";
-import { objectMembers } from "../src/internal/cachesecret.js";
-import { MIN_PREFIX_PROMPT_BYTES, prefixInput, PREFIX_WINDOW_BYTES } from "../src/internal/gateway/cache-prefix.js";
-import { bearerCredential, CACHE_PREFIX_HEADER, MAX_BODY_BYTES, MODEL_HEADER, multipartModel, prepare, scopeCache } from "../src/internal/gateway/prepare.js";
-import { callerKey, fetchReplica, MAX_CALLER_REPLICAS, MAX_CALLERS, MAX_PICK_ATTEMPTS, MAX_REPLICAS, PROJECT_HEADER, refusalError, REPO_HEADER, Routes, SEAL_HEADER, type Caller, type PickedReplica } from "../src/internal/gateway/routed.js";
-import { GatewayTransport, listsModels, MAX_SEAL_REDIRECTS, rank, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
+import { CACHE_HINTS_HEADER, FIELD_BUDGET_BYTES } from "../src/internal/gateway/cache-hints.js";
+import { MAX_BODY_BYTES, MODEL_HEADER, multipartModel, prepare } from "../src/internal/gateway/prepare.js";
+import { fetchReplica, MAX_PICK_ATTEMPTS, MAX_REMEMBERED, MAX_REPLICAS, memoryKey, PROJECT_HEADER, refusalError, REPO_HEADER, SEAL_HEADER, type Caller, type PickedReplica } from "../src/internal/gateway/routed.js";
+import { GatewayTransport, listsModels, MAX_SEAL_REDIRECTS, type GatewayTransportConfig } from "../src/internal/gateway/transport.js";
 import { shapeOf } from "../src/internal/transport/transport.js";
 import type { Catalog, Fetch, ModelPin, Policy } from "../src/options.js";
 import { SDK_VERSION } from "../src/version.js";
 import type { Pin } from "../../verifier/src/index.js";
 import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, UsageError, type VerificationReport, type Verifier } from "../../verifier/src/index.js";
+import { SENT_FOR_CALLER_SECRET, SENT_FOR_TEST_SECRET } from "./helpers/cache-scope.js";
 import { createEhbpPeer, fetchOf, type EhbpPeer } from "./helpers/ehbp-peer.js";
 import { verifiedReport } from "./helpers/report.js";
 
@@ -274,140 +274,97 @@ describe("GatewayPolicy", () => {
   });
 });
 
-// The cache salt and prefix of the specification's vector: secret test-secret,
-// Authorization: Bearer test-api-key, and SPEC_BODY, whose prompt_cache_key
-// lets a prompt under the floor carry its prefix.
-const SPEC_BODY = '{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}';
-const SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8";
-const SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0";
+// The specification's vector: the client-level secret test-secret and a chat body that has every hinted field.
 const SPEC_SECRET = "test-secret";
+const SPEC_BODY = '{"model":"test-model","prompt_cache_key":"spec","tools":[{"strict":true,"name":"f","n":1.5}],"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"}]}';
+/** The partition hint of every request under the vector's secret, and the hints of the vector's first user message. */
+const P = "p=2887dac03c29918ecc3f73d87cbdcb32";
+const HELLO = "u=547ca5cd239b55d21b629ae556826be4; c=36a2a06026fdd9f98935dbc585c5c944";
+const SPEC_HINTS = `v=1; ${P}; k=51bdb59471bd66de059ebb31078d37a3; t=6d8e0eab54c5877e6fddf427d0ad6bc0; s=f182391294f72c108830a4841b5eecc1; ${HELLO}; n=174`;
 const SPEC_AUTHORIZATION = "Bearer test-api-key";
 const CHAT_PATH = "/v1/chat/completions";
+const SENT_MEMBERS = `"user_cache_secret":"${SENT_FOR_TEST_SECRET.user_cache_secret}","cache_salt":"${SENT_FOR_TEST_SECRET.cache_salt}"`;
 
-/** The cache salt and prefix of a request with `body` to `path`, under the vector's secret and, unless another is given, its credential. */
-async function cacheScopeOf(path: string, body: string, authorization = SPEC_AUTHORIZATION): Promise<{ salt: string | undefined; prefix: string | null }> {
-  const headers = new Headers({ authorization });
-  const text = await scopeCache(headers, path, body, SPEC_SECRET);
-  return { salt: (JSON.parse(text) as { cache_salt?: string }).cache_salt, prefix: headers.get(CACHE_PREFIX_HEADER) };
+/** What a gateway client makes of a JSON `POST` of `body` to `path` under `secret`: the body that it sends, and the request's headers. */
+async function shaped(path: string, body: string, secret = SPEC_SECRET, given: Record<string, string> = {}): Promise<{ body: string; headers: Headers; hints: string | null }> {
+  const headers = new Headers({ "content-type": "application/json", ...given });
+  const out = await prepare(shapeOf(`https://gateway.example${path}`, { method: "POST", body, headers }), headers, body, secret);
+  return { body: typeof out.body === "string" ? out.body : new TextDecoder().decode(out.body as Uint8Array), headers: out.headers, hints: out.headers.get(CACHE_HINTS_HEADER) };
 }
 
-const prefixOf = async (path: string, body: string): Promise<string | null> => (await cacheScopeOf(path, body)).prefix;
+/** The members of a cache hints header, by name. */
+const membersOf = (hints: string | null): Record<string, string> => Object.fromEntries((hints ?? "").split("; ").map((member) => member.split("=") as [string, string]));
 
-/** The bytes that the cache prefix of a chat request with `body` is the HMAC of, one character per byte. */
-function chatPrefixInput(body: string): string {
-  const input = prefixInput(CHAT_PATH, body, objectMembers(body)!);
-  return input === undefined ? "" : Buffer.from(input).toString("latin1");
-}
+/** The hint named `name` of `input`, one character per byte, under `secret`, recomputed with Node's own primitives. */
+const hint = (name: string, input: string, secret = SPEC_SECRET): string =>
+  createHmac("sha256", Buffer.from(hkdfSync("sha256", secret, "", "tinfoil/client-cache-hints/v1", 32)))
+    .update(`${name}\0${input}`, "latin1")
+    .digest("hex")
+    .slice(0, 32);
 
 /** `content` behind its length, as the specification frames it, one character per byte. */
-const lp = (content: string): string => String.fromCharCode(0, 0, content.length >> 8, content.length & 0xff) + content;
+const lp = (content: string): string => String.fromCharCode(content.length >>> 24, (content.length >>> 16) & 0xff, (content.length >>> 8) & 0xff, content.length & 0xff) + content;
+/** `text` as its UTF-8 bytes, one character per byte. */
+const utf8Bytes = (text: string): string => Buffer.from(text).toString("latin1");
 
 describe("prepare", () => {
   const url = "https://gateway.example/v1/chat/completions";
 
-  it("derives the specification's cache salt and prefix, dropping the secret and keeping the caller's bytes", async () => {
-    const headers = new Headers({ "content-type": "application/json", authorization: "Bearer test-api-key" });
-    const out = await prepare(shapeOf(url, { method: "POST", body: SPEC_BODY, headers }), headers, SPEC_BODY, "test-secret");
+  it("sets the specification's cache scope and hints, keeping the caller's bytes and the root secret to itself", async () => {
+    const headers = new Headers({ "content-type": "application/json", authorization: SPEC_AUTHORIZATION });
+    const out = await prepare(shapeOf(url, { method: "POST", body: SPEC_BODY, headers }), headers, SPEC_BODY, SPEC_SECRET);
     expect(out.headers.get(MODEL_HEADER)).toBe("test-model");
-    expect(out.headers.get(CACHE_PREFIX_HEADER)).toBe(SPEC_PREFIX);
-    expect(out.body).toBe(`${SPEC_BODY.slice(0, -1)},"cache_salt":"${SPEC_SALT}"}`);
+    expect(out.headers.get(CACHE_HINTS_HEADER)).toBe(SPEC_HINTS);
+    expect(out.body).toBe(`${SPEC_BODY.slice(0, -1)},${SENT_MEMBERS}}`);
     expect(out.replayable).toBe(true);
-  });
-
-  it("takes the per-request secret over the client's and never forwards it", async () => {
-    const scope = async (clientSecret: string, authorization: string, body: string) => {
-      const headers = new Headers({ "content-type": "application/json", ...(authorization === "" ? {} : { authorization }) });
-      const text = await scopeCache(headers, CHAT_PATH, body, clientSecret);
-      expect(text).not.toContain("user_cache_secret");
-      return { salt: (JSON.parse(text) as { cache_salt?: string }).cache_salt, prefix: headers.get(CACHE_PREFIX_HEADER) };
-    };
-    const got = await scope("client-secret", "Bearer test-api-key", '{"model":"test-model","prompt_cache_key":"k","user_cache_secret":"end-user"}');
-    const want = await scope("end-user", "Bearer test-api-key", '{"model":"test-model","prompt_cache_key":"k"}');
-    expect(got.prefix).toMatch(/^[0-9a-f]{64}$/);
-    expect(got).toEqual(want);
-    const client = await scope("client-secret", "Bearer test-api-key", '{"model":"test-model","prompt_cache_key":"k"}');
-    expect(client.salt).not.toBe(got.salt);
-    expect(client.prefix).not.toBe(got.prefix);
-    for (const authorization of ["Bearer test-api-key", "bearer test-api-key", " BEARER  test-api-key "]) {
-      expect(await scope("test-secret", authorization, SPEC_BODY), authorization).toEqual({ salt: SPEC_SALT, prefix: SPEC_PREFIX });
-    }
-    const noKey = await scope("test-secret", "", SPEC_BODY);
-    for (const authorization of ["Basic test-api-key", "Bearertest-api-key", "Bearer"]) {
-      expect(await scope("test-secret", authorization, SPEC_BODY), authorization).toEqual(noKey);
-    }
-    const other = await scope("test-secret", "Bearer other-api-key", SPEC_BODY);
-    for (const scoped of [noKey, other]) {
-      expect(scoped.salt).not.toBe(SPEC_SALT);
-      expect(scoped.prefix).not.toBe(SPEC_PREFIX);
-    }
-    expect(noKey.salt).not.toBe(other.salt);
-    expect(noKey.prefix).not.toBe(other.prefix);
-    expect(bearerCredential("Bearer  k ")).toBe("k");
-  });
-
-  it("keys the cache scope on an access token's subject, and on any other credential itself", async () => {
-    const scopeOf = (credential: string) => cacheScopeOf(CHAT_PATH, SPEC_BODY, `Bearer ${credential}`);
-    // The vector's scope under `identity`, recomputed with Node's own primitives.
-    const scopeUnder = (identity: string) => ({
-      salt: Buffer.from(hkdfSync("sha256", SPEC_SECRET, identity, "tinfoil/client-cache-salt/v2", 32)).toString("base64url"),
-      prefix: createHmac("sha256", Buffer.from(hkdfSync("sha256", SPEC_SECRET, identity, "tinfoil/client-cache-route/v3", 32)))
-        .update(chatPrefixInput(SPEC_BODY), "latin1")
-        .digest("hex"),
-    });
-    expect(scopeUnder("test-api-key")).toEqual({ salt: SPEC_SALT, prefix: SPEC_PREFIX });
-    // The specification's tokens of the subject test-api-key: one typed at+jwt, one typed application/AT+JWT with other claims and another signature.
-    for (const token of [
-      "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl",
-      "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU",
-    ]) {
-      expect(await scopeOf(token), token).toEqual({ salt: SPEC_SALT, prefix: SPEC_PREFIX });
-    }
-    // The specification's token typed JWT is a credential like any other.
-    const typedJWT = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl";
-    expect((await scopeOf(typedJWT)).salt).toBe("wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k");
-    expect(await scopeOf(typedJWT)).toEqual(scopeUnder(typedJWT));
-
-    const part = (value: unknown): string => Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64url");
-    const header = part({ alg: "ES256", typ: "at+jwt" });
-    const payload = part({ sub: "test-api-key" });
-    const signature = part("signature");
-    // A subject is the string that the payload's JSON encodes, and another subject is another caller.
-    expect(await scopeOf(`${header}.${part({ sub: "us\u00e9r-1" })}.${signature}`)).toEqual(scopeUnder("us\u00e9r-1"));
-    const notAccessTokens: Record<string, string> = {
-      "an empty third part": `${header}.${payload}.`,
-      "a third part outside the alphabet": `${header}.${payload}.sig!`,
-      "a third part in the standard alphabet": `${header}.${payload}.a+b/`,
-      "a padded third part": `${header}.${payload}.c2lnbg==`,
-      "a third part of one character": `${header}.${payload}.c`,
-      "no sub": `${header}.${part({ exp: 1 })}.${signature}`,
-      "an empty sub": `${header}.${part({ sub: "" })}.${signature}`,
-      "a sub that is not a string": `${header}.${part({ sub: 7 })}.${signature}`,
-      "a payload that is not JSON": `${header}.${part("test-api-key")}.${signature}`,
-      "a header that is not JSON": `${part("at+jwt")}.${payload}.${signature}`,
-      "a header without a type": `${part({ alg: "ES256" })}.${payload}.${signature}`,
-      "a header behind a byte order mark": `${part('\ufeff{"typ":"at+jwt"}')}.${payload}.${signature}`,
-      "two parts": `${header}.${payload}`,
-      "four parts": `${header}.${payload}.${signature}.${signature}`,
-    };
-    for (const [name, credential] of Object.entries(notAccessTokens)) {
-      const scoped = await scopeOf(credential);
-      expect(scoped, name).toEqual(scopeUnder(credential));
-      expect(scoped.salt, name).not.toBe(SPEC_SALT);
+    // No header holds the secret or a value that the body carries for it.
+    for (const [name, value] of out.headers) {
+      for (const kept of [SPEC_SECRET, ...Object.values(SENT_FOR_TEST_SECRET)]) expect(value, name).not.toContain(kept);
     }
   });
 
-  it("replaces an empty-string secret member, and a caller's prefix only when it has a secret", async () => {
-    const unkeyed = new Headers({ "content-type": "application/json", [CACHE_PREFIX_HEADER]: "stale" });
-    const text = await scopeCache(unkeyed, CHAT_PATH, '{"user_cache_secret":"","model":"m"}', "s");
-    expect(text).toBe(`{"model":"m","cache_salt":${JSON.stringify((JSON.parse(text) as { cache_salt: string }).cache_salt)}}`);
-    // A request that is not keyed loses the caller's prefix.
-    expect(unkeyed.get(CACHE_PREFIX_HEADER)).toBeNull();
-    const keyed = new Headers({ authorization: SPEC_AUTHORIZATION, [CACHE_PREFIX_HEADER]: "stale" });
-    await scopeCache(keyed, CHAT_PATH, SPEC_BODY, SPEC_SECRET);
-    expect(keyed.get(CACHE_PREFIX_HEADER)).toBe(SPEC_PREFIX);
-    const unscoped = new Headers({ [CACHE_PREFIX_HEADER]: "callers" });
-    expect(await scopeCache(unscoped, CHAT_PATH, SPEC_BODY, "")).toBe(SPEC_BODY);
-    expect(unscoped.get(CACHE_PREFIX_HEADER)).toBe("callers");
+  it("takes a body's own secret as the root secret of its scope and of its hints", async () => {
+    const own = await shaped(CHAT_PATH, '{"model":"test-model","user_cache_secret":"caller-secret","messages":[{"role":"user","content":"hello"}]}');
+    expect(JSON.parse(own.body)).toEqual({ model: "test-model", messages: [{ role: "user", content: "hello" }], ...SENT_FOR_CALLER_SECRET });
+    // The size is that of the body as the caller gave it.
+    expect(own.hints).toBe("v=1; p=96f672e71f7fa02128d81fabc7801905; u=cf5c904624e953db49539030eef33813; c=7be92938aa5fc77e498ab3c437baeb4d; n=105");
+    expect(own.body).not.toContain("caller-secret");
+    // Under another client-level secret, every hint and both members differ.
+    const other = await shaped(CHAT_PATH, SPEC_BODY, "another-secret");
+    const [spec, others] = [membersOf(SPEC_HINTS), membersOf(other.hints)];
+    for (const name of ["p", "k", "t", "s", "u", "c"]) expect(others[name], name).not.toBe(spec[name]);
+    expect([others.v, others.n]).toEqual(["1", "174"]);
+    for (const value of Object.values(SENT_FOR_TEST_SECRET)) expect(other.body).not.toContain(value);
+  });
+
+  it("derives the same scope and hints whatever the request's credential", async () => {
+    const credentials = [
+      SPEC_AUTHORIZATION,
+      "Bearer other-api-key",
+      // An access token, whose subject is test-api-key.
+      "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl",
+      "Basic dGVzdDp0ZXN0",
+      undefined,
+    ];
+    for (const authorization of credentials) {
+      const got = await shaped(CHAT_PATH, SPEC_BODY, SPEC_SECRET, authorization === undefined ? {} : { authorization });
+      expect([got.hints, got.body], authorization).toEqual([SPEC_HINTS, `${SPEC_BODY.slice(0, -1)},${SENT_MEMBERS}}`]);
+    }
+  });
+
+  it("replaces a caller's hints on a request that it scopes, and keeps them on any other", async () => {
+    const callers = { [CACHE_HINTS_HEADER]: "v=1; p=callers; n=1" };
+    expect((await shaped(CHAT_PATH, SPEC_BODY, SPEC_SECRET, callers)).hints).toBe(SPEC_HINTS);
+    const kept: [string, string, string, string][] = [
+      ["an endpoint that carries no scope", "/v1/embeddings", '{"model":"test-model","input":"hello","user_cache_secret":"caller-secret"}', SPEC_SECRET],
+      ["a body that is not an object", CHAT_PATH, '["hello"]', SPEC_SECRET],
+      ["a request without a root secret", CHAT_PATH, SPEC_BODY, ""],
+    ];
+    for (const [what, path, body, secret] of kept) {
+      expect([(await shaped(path, body, secret, callers)).hints, (await shaped(path, body, secret, callers)).body], what).toEqual([callers[CACHE_HINTS_HEADER], body]);
+      // Without a caller's hints, such a request has none.
+      expect((await shaped(path, body, secret)).hints, what).toBeNull();
+    }
   });
 
   it("refuses a body that repeats its model, its secret, or its cache salt, on any path and whatever the model header", async () => {
@@ -431,11 +388,6 @@ describe("prepare", () => {
         }
       }
     }
-    await expect(scopeCache(new Headers(), CHAT_PATH, '{"model":"m","user_cache_secret":"a","user_cache_secret":"b"}', "s")).rejects.toThrow('request body repeats the "user_cache_secret" member');
-    await expect(scopeCache(new Headers(), CHAT_PATH, '{"model":"m","cache_salt":"a","cache_salt":"b"}', "s")).rejects.toThrow('request body repeats the "cache_salt" member');
-    const replaced = await scopeCache(new Headers(), CHAT_PATH, '{"cache_salt":"stale","model":"m"}', "s");
-    expect(replaced).toMatch(/^\{"cache_salt":"[A-Za-z0-9_-]{43}","model":"m"\}$/);
-    expect(replaced).not.toContain("stale");
   });
 
   it("forwards a body that repeats another member, or that isn't one JSON object, as it was sent", async () => {
@@ -532,7 +484,7 @@ describe("prepare", () => {
     expect(get.headers.get(MODEL_HEADER)).toBeNull();
     const embeddings = await prepare(shapeOf("https://gateway.example/v1/embeddings", { method: "POST", body: "{}" }), new Headers({ "content-type": "application/json" }), '{"model":"e","prompt_cache_key":"k","input":"x"}', "s");
     expect(embeddings.headers.get(MODEL_HEADER)).toBe("e");
-    expect(embeddings.headers.get(CACHE_PREFIX_HEADER)).toBeNull();
+    expect(embeddings.headers.get(CACHE_HINTS_HEADER)).toBeNull();
     expect(embeddings.body).toBe('{"model":"e","prompt_cache_key":"k","input":"x"}');
     const explicit = await prepare(shapeOf(url, { method: "POST", body: "{}" }), new Headers({ "content-type": "application/json", [MODEL_HEADER]: "set" }), '{"model":"body"}', "");
     expect(explicit.headers.get(MODEL_HEADER)).toBe("set");
@@ -560,150 +512,96 @@ describe("prepare", () => {
   });
 });
 
-describe("cache prefix", () => {
-  const long = "x".repeat(MIN_PREFIX_PROMPT_BYTES);
-  const chat = (tools: string, system: string, user: string, rest = ""): string =>
-    `{"model":"test-model","tools":${tools},"messages":[{"role":"system","content":"${system}"},{"role":"user","content":"${user}"}${rest}]}`;
-  const TOOL = '[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]';
+describe("cache hints", () => {
+  const chat = (messages: string, more = ""): string => `{"model":"test-model"${more},"messages":[${messages}]}`;
+  const SYS = '{"role":"system","content":"sys"}';
+  const USER = '{"role":"user","content":"hello"}';
+  const S = "s=f182391294f72c108830a4841b5eecc1";
+  const K = "k=51bdb59471bd66de059ebb31078d37a3";
+  const LOOKUP = '{"type":"function","function":{"name":"lookup","description":"Look a word up.","parameters":{"type":"object","properties":{}}}}';
+  /** Three tools whose flattening is longer than a field's budget. */
+  const LONG_TOOLS = [0, 1, 2].map((i) => `{"type":"function","function":{"name":"lookup_${i}","description":"${`Look a word up in dictionary ${i}. `.repeat(16)}","parameters":{"type":"object","properties":{}}}}`).join(",");
+  const WORDS = "word ".repeat(400);
 
-  it("covers the prompt_cache_key, the tools, the system message and the first user message, as the router's key does", async () => {
-    const base = await prefixOf(CHAT_PATH, chat(TOOL, "be brief", `first question ${long}`));
-    expect(base).toMatch(/^[0-9a-f]{64}$/);
-    const same: [string, string][] = [
-      ["later turns of a conversation", chat(TOOL, "be brief", `first question ${long}`, ',{"role":"assistant","content":"an answer"},{"role":"user","content":"a second question"}')],
-      ["the members of an object in another order", chat('[{"function":{"parameters":{"type":"object"},"name":"lookup"},"type":"function"}]', "be brief", `first question ${long}`)],
-      ["the system message under the developer role", chat(TOOL, "be brief", `first question ${long}`).replace('"role":"system"', '"role":"developer"')],
-      ["a sampling parameter", chat(TOOL, "be brief", `first question ${long}`).replace('"model":"test-model"', '"model":"test-model","temperature":0.5')],
-      ["another model", chat(TOOL, "be brief", `first question ${long}`).replace('"model":"test-model"', '"model":"other-model"')],
-    ];
-    for (const [what, body] of same) expect(await prefixOf(CHAT_PATH, body), what).toBe(base);
+  // The shared vectors of the client specification, each a request under the secret test-secret and the hints that it carries.
+  const vectors: [string, string, string, string][] = [
+    ["every field", CHAT_PATH, SPEC_BODY, SPEC_HINTS],
+    ["a later turn, with another model, another sampling parameter and a tool's members in another order", CHAT_PATH, `{"temperature":0.2,"model":"another-model","prompt_cache_key":"spec","tools":[{"name":"f","n":1.5,"strict":true}],"messages":[${SYS},${USER},{"role":"assistant","content":"hi"},{"role":"user","content":"and then?"}]}`, SPEC_HINTS.replace("n=174", "n=269")],
+    ["the partition alone", CHAT_PATH, chat(""), `v=1; ${P}; n=36`],
+    ["a prompt_cache_key alone", CHAT_PATH, chat("", ',"prompt_cache_key":"spec"'), `v=1; ${P}; ${K}; n=62`],
+    ["tools alone", CHAT_PATH, chat("", `,"tools":[${LOOKUP}]`), `v=1; ${P}; t=9dbdca2a980b22d40987b4c1ffdb2d68; n=174`],
+    ["a system message alone", CHAT_PATH, chat(SYS), `v=1; ${P}; ${S}; n=69`],
+    ["a first user message alone", CHAT_PATH, chat(USER), `v=1; ${P}; ${HELLO}; n=69`],
+    ["no tools", CHAT_PATH, chat(`${SYS},${USER}`, ',"prompt_cache_key":"spec"'), `v=1; ${P}; ${K}; ${S}; ${HELLO}; n=129`],
+    ["fields that flatten to nothing", CHAT_PATH, chat(`{"role":"system","content":null},${USER}`, ',"prompt_cache_key":"","tools":[]'), `v=1; ${P}; ${HELLO}; n=135`],
+    ["a prompt_cache_key that is not a string", CHAT_PATH, chat(USER, ',"prompt_cache_key":7'), `v=1; ${P}; ${HELLO}; n=90`],
+    ["an empty system message", CHAT_PATH, chat(`{"role":"system","content":""},${USER}`), `v=1; ${P}; s=8668325156c9250d544536b60537cfb3; ${HELLO}; n=100`],
+    ["a system message under the developer role", CHAT_PATH, chat(`{"role":"developer","content":"sys"},${USER}`), `v=1; ${P}; ${S}; ${HELLO}; n=106`],
+    ["a first user message of content parts", CHAT_PATH, chat('{"role":"user","content":[{"type":"text","text":"hello"},{"type":"text","text":"world"}]}'), `v=1; ${P}; u=04d4348f2e5f386576e3949cadb5ddde; c=a50aa66363ed4b64163da53babd9827e; n=125`],
+    ["numbers as the body writes them", CHAT_PATH, chat(USER, ',"tools":[{"name":"f","ratio":1.50e0,"seed":12345678901234567890}]'), `v=1; ${P}; t=f3e9c604443eeb9fe69f5ac32b0df0dd; ${HELLO}; n=135`],
+    ["a first user message past its budget", CHAT_PATH, chat(`{"role":"user","content":"${WORDS}"}`), `v=1; ${P}; u=5e9ba26abd879cd7f132ab411c54cb89; c=b2ba624e9fd5a2fa25182d000a0c3017; n=2064`],
+    ["a system message past its budget, which takes nothing from the user message's", CHAT_PATH, chat(`{"role":"system","content":"${"rule ".repeat(600)}"},${USER}`), `v=1; ${P}; s=33ff153203ddce91f30f3e4de6910541; ${HELLO}; n=3100`],
+    ["tools past their budget, which take nothing from the messages'", CHAT_PATH, chat(`${SYS},${USER}`, `,"tools":[${LONG_TOOLS}]`), `v=1; ${P}; t=899b9a21877a6d5f7cc47d8fbf068226; ${S}; ${HELLO}; n=1994`],
+    ["a budget that ends inside a character", CHAT_PATH, chat(`{"role":"user","content":"${"a".repeat(1019)}\u00e9z"}`), `v=1; ${P}; u=1c2dbb47c96c6e50f35e5bfe6d8271df; c=9bf179f426972a780936ed6acb634e18; n=1086`],
+    ["a budget that ends after a frame", "/v1/completions", `{"model":"test-model","prompt":["${"a".repeat(1016)}","b"]}`, `v=1; ${P}; u=c1584d2666d23298235f9e262f1399b3; c=c79ae848df2f9ea950ece52276a18bf5; n=1056`],
+    ["a budget that cuts a second frame", "/v1/completions", `{"model":"test-model","prompt":["${"a".repeat(1015)}","bc"]}`, `v=1; ${P}; u=01fa846d8884961fdae4000b3b8b2815; c=4afa785becc22f61344180f395279c89; n=1056`],
+    ["completions", "/v1/completions", '{"model":"test-model","prompt":"hello"}', `v=1; ${P}; ${HELLO}; n=39`],
+    ["Responses with instructions, which a developer item doesn't replace", "/v1/responses", `{"model":"test-model","instructions":"sys","input":[{"role":"developer","content":"other"},${USER}]}`, `v=1; ${P}; ${S}; ${HELLO}; n=126`],
+    ["Responses with a developer item", "/v1/responses", `{"model":"test-model","input":[{"role":"developer","content":"sys"},${USER}]}`, `v=1; ${P}; ${S}; ${HELLO}; n=103`],
+    ["Responses with null instructions and a system item", "/v1/responses", `{"model":"test-model","instructions":null,"input":[${USER},${SYS},{"role":"developer","content":"other"}]}`, `v=1; ${P}; ${S}; ${HELLO}; n=159`],
+    ["Responses with a text input", "/v1/responses", '{"model":"test-model","input":"hello"}', `v=1; ${P}; ${HELLO}; n=38`],
+    ["a gateway mounted under a path", "/proxy/chat/completions", chat(USER), `v=1; ${P}; ${HELLO}; n=69`],
+  ];
 
-    const keyed = (key: string): string => `{"prompt_cache_key":"${key}",${chat(TOOL, "be brief", `first question ${long}`).slice(1)}`;
-    const different: [string, string][] = [
-      ["another first user message", chat(TOOL, "be brief", `another question ${long}`)],
-      ["another system message", chat(TOOL, "be thorough", `first question ${long}`)],
-      ["other tools", chat('[{"type":"function","function":{"name":"search"}}]', "be brief", `first question ${long}`)],
-      ["a prompt_cache_key", keyed("tenant-a")],
-    ];
-    for (const [what, body] of different) {
-      const prefix = await prefixOf(CHAT_PATH, body);
-      expect(prefix, what).toMatch(/^[0-9a-f]{64}$/);
-      expect(prefix, what).not.toBe(base);
+  it("are those of the specification's vectors", async () => {
+    for (const [what, path, body, hints] of vectors) {
+      const got = await shaped(path, body);
+      expect(got.hints, what).toBe(hints);
+      expect(Number(membersOf(got.hints).n), what).toBe(Buffer.byteLength(body));
+      expect(JSON.parse(got.body), what).toEqual({ ...(JSON.parse(body) as object), ...SENT_FOR_TEST_SECRET });
     }
-    expect(await prefixOf(CHAT_PATH, keyed("tenant-a"))).not.toBe(await prefixOf(CHAT_PATH, keyed("tenant-b")));
   });
 
-  it("shares one window between the three fields, and ignores what lies past it", async () => {
-    // A system message that fills the window leaves the first user message out, so the conversations of one application share a prefix.
-    const fills = "s".repeat(PREFIX_WINDOW_BYTES);
-    expect(await prefixOf(CHAT_PATH, chat("null", fills, `one question ${long}`))).toBe(await prefixOf(CHAT_PATH, chat("null", fills, `another question ${long}`)));
-    const half = fills.slice(0, PREFIX_WINDOW_BYTES / 2);
-    expect(await prefixOf(CHAT_PATH, chat("null", half, `one question ${long}`))).not.toBe(await prefixOf(CHAT_PATH, chat("null", half, `another question ${long}`)));
-    expect(await prefixOf(CHAT_PATH, chat("null", "be brief", `same start ${long} one end`))).toBe(await prefixOf(CHAT_PATH, chat("null", "be brief", `same start ${long} another end`)));
-  });
-
-  it("covers each endpoint's own fields", async () => {
-    const endpoints: [string, string, string, string][] = [
-      ["responses: instructions and the first user input", "/v1/responses", `{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"first ${long}"}]}`, `{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"other ${long}"}]}`],
-      ["responses: other instructions", "/v1/responses", `{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"first ${long}"}]}`, `{"model":"test-model","instructions":"be thorough","input":[{"role":"user","content":"first ${long}"}]}`],
-      ["responses: a text input", "/v1/responses", `{"model":"test-model","input":"first ${long}"}`, `{"model":"test-model","input":"other ${long}"}`],
-      ["completions: the prompt", "/v1/completions", `{"model":"test-model","prompt":"first ${long}"}`, `{"model":"test-model","prompt":"other ${long}"}`],
-    ];
-    for (const [what, path, body, other] of endpoints) {
-      const prefix = await prefixOf(path, body);
-      expect(prefix, what).toMatch(/^[0-9a-f]{64}$/);
-      expect(await prefixOf(path, other), what).not.toBe(prefix);
-      expect(await prefixOf(path, `{"max_tokens":5,${body.slice(1)}`), what).toBe(prefix);
-    }
-    const responses = `{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"first ${long}"}`;
-    expect(await prefixOf("/v1/responses", `${responses},{"role":"assistant","content":"answer"}]}`)).toBe(await prefixOf("/v1/responses", `${responses}]}`));
-  });
-
-  it("is the HMAC of the specification's input: the key and the three flattened fields, each behind its length", async () => {
-    expect(await cacheScopeOf(CHAT_PATH, SPEC_BODY)).toEqual({ salt: SPEC_SALT, prefix: SPEC_PREFIX });
-    const input = chatPrefixInput(SPEC_BODY);
-    expect(input).toBe(lp("spec") + lp("") + lp("") + lp(lp("hello")));
-    expect(input).toHaveLength(29);
-    // Recomputed with Node's own primitives from the input that the specification spells out.
-    const key = hkdfSync("sha256", SPEC_SECRET, "test-api-key", "tinfoil/client-cache-route/v3", 32);
-    expect(createHmac("sha256", Buffer.from(key)).update(input, "latin1").digest("hex")).toBe(SPEC_PREFIX);
+  it("are each the keyed hash of one field's flattening, behind the member's letter", async () => {
     // Object members go by name, and each name and scalar behind its length.
     const flatTool = lp("n") + lp("1.5") + lp("name") + lp("f") + lp("strict") + lp("true");
     expect(flatTool).toHaveLength(43);
-    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":[{"strict":true,"name":"f","n":1.5}],"messages":[{"role":"system","content":"sys"}]}')).toBe(lp("k") + lp(flatTool) + lp(lp("sys")) + lp(""));
-    // A number is its token in the body, however a runtime would print it.
-    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":[{"n":1.50e0,"big":12345678901234567890,"neg":-0.0}]}')).toBe(
-      lp("k") + lp(lp("big") + lp("12345678901234567890") + lp("n") + lp("1.50e0") + lp("neg") + lp("-0.0")) + lp("") + lp(""),
-    );
+    expect(membersOf((await shaped(CHAT_PATH, SPEC_BODY)).hints)).toEqual({ v: "1", p: hint("p", ""), k: hint("k", "spec"), t: hint("t", flatTool), s: hint("s", lp("sys")), u: hint("u", lp("hello")), c: hint("c", lp("hello")), n: "174" });
+    // Within its budget a field is cut at a frame's end, which its length follows; the whole first user message has a hint of its own.
+    const room = FIELD_BUDGET_BYTES - 4;
+    const long = membersOf((await shaped(CHAT_PATH, chat(`{"role":"user","content":"${WORDS}"}`))).hints);
+    expect([long.u, long.c]).toEqual([hint("u", lp(WORDS.slice(0, room))), hint("c", lp(WORDS))]);
+    // First user messages that differ only past the budget share the hint of the budget, and no other.
+    const other = membersOf((await shaped(CHAT_PATH, chat(`{"role":"user","content":"${WORDS}!"}`))).hints);
+    expect([other.u === long.u, other.c === long.c]).toEqual([true, false]);
     // A null and a missing value flatten into nothing; a false and an empty string into a frame each.
-    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":[null,false,"",{"a":null}]}')).toBe(lp("k") + lp(lp("false") + lp("") + lp("a")) + lp("") + lp(""));
+    expect(membersOf((await shaped(CHAT_PATH, chat("", ',"tools":[null,false,"",{"a":null}]'))).hints).t).toBe(hint("t", lp("false") + lp("") + lp("a")));
     // The last of a repeated member counts, and the first message of each role, whatever follows.
-    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":[{"a":1,"a":2}],"tools":[{"a":3,"a":4}],"messages":["text",{"role":"user","content":"one"},{"role":"system"},{"role":"system","content":"late"},{"role":"user","content":"two"}]}')).toBe(
-      lp("k") + lp(lp("a") + lp("4")) + lp("") + lp(lp("one")),
-    );
+    const repeats = '{"model":"m","tools":[{"a":1,"a":2}],"tools":[{"a":3,"a":4}],"messages":["text",{"role":"user","content":"one"},{"role":"system"},{"role":"system","content":"late"},{"role":"user","content":"two"}]}';
+    expect(membersOf((await shaped(CHAT_PATH, repeats)).hints)).toEqual({ v: "1", p: hint("p", ""), t: hint("t", lp("a") + lp("4")), u: hint("u", lp("one")), c: hint("c", lp("one")), n: String(repeats.length) });
   });
 
-  it("orders member names by their bytes and cuts a frame at a byte", () => {
-    const utf8Bytes = (text: string): string => Buffer.from(text).toString("latin1");
+  it("order member names by their bytes and cut a frame at a byte", async () => {
     // U+FF5E sorts before U+1F600 by bytes, and after it by UTF-16 units.
-    expect(chatPrefixInput('{"prompt_cache_key":"k","tools":{"\\ud83d\\ude00":1,"\\uff5e":2}}')).toBe(lp("k") + lp(lp(utf8Bytes("\uff5e")) + lp("2") + lp(utf8Bytes("\u{1f600}")) + lp("1")) + lp("") + lp(""));
-    // The window ends inside a character: its first bytes are kept, and the frame's length is that of the bytes kept.
-    const room = PREFIX_WINDOW_BYTES - 4;
+    const ordered = await shaped(CHAT_PATH, chat("", ',"tools":{"\\ud83d\\ude00":1,"\\uff5e":2}'));
+    expect(membersOf(ordered.hints).t).toBe(hint("t", lp(utf8Bytes("\uff5e")) + lp("2") + lp(utf8Bytes("\u{1f600}")) + lp("1")));
+    // The budget ends inside a character: its first bytes are kept, and the frame's length is that of the bytes kept.
+    const room = FIELD_BUDGET_BYTES - 4;
     for (const tail of ["\u20ac\u20ac", "\u{1f600}\u{1f600}"]) {
       for (let before = room - 6; before < room; before++) {
         const system = "a".repeat(before) + tail;
-        const kept = utf8Bytes(system).slice(0, room);
-        const body = `{"prompt_cache_key":"k","messages":[{"role":"system","content":"${system}"},{"role":"user","content":"later"}]}`;
-        expect(chatPrefixInput(body) === lp("k") + lp("") + lp(lp(kept)) + lp(""), `${JSON.stringify(tail)} after ${before} bytes`).toBe(true);
+        const got = membersOf((await shaped(CHAT_PATH, chat(`{"role":"system","content":"${system}"},${USER}`))).hints);
+        expect(got.s === hint("s", lp(utf8Bytes(system).slice(0, room))), `${JSON.stringify(tail)} after ${before} bytes`).toBe(true);
+        // The field after it has its whole budget.
+        expect(got.u).toBe(hint("u", lp("hello")));
       }
     }
   });
 
-  it("flattens a value nested to any depth", () => {
+  it("flatten a value nested to any depth", async () => {
     const depth = 100_000;
-    const body = `{"prompt_cache_key":"k","tools":${"[".repeat(depth)}"x"${"]".repeat(depth)}}`;
-    expect(chatPrefixInput(body)).toBe(lp("k") + lp(lp("x")) + lp("") + lp(""));
-  });
-
-  // The floor applies to the router's measure of an endpoint's prompt: the string bytes of tools and of every message's content.
-  it("needs a prompt at the floor, or a prompt_cache_key", async () => {
-    const cases: [string, string, (filler: string) => string, number][] = [
-      ["chat", CHAT_PATH, (filler) => `{"model":"test-model","messages":[{"role":"system","content":"sys"},{"role":"user","content":"${filler}"}]}`, "sys".length],
-      ["chat with tools and content parts", CHAT_PATH, (filler) => `{"model":"test-model","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":[{"type":"text","text":"${filler}"}]}]}`, "function".length + "f".length + "text".length],
-      ["chat whose text takes two bytes for each character", CHAT_PATH, (filler) => `{"model":"test-model","messages":[{"role":"user","content":"${"é".repeat(8)}${filler}"}]}`, 16],
-      ["completions", "/v1/completions", (filler) => `{"model":"test-model","prompt":["${filler}","end"]}`, "end".length],
-      ["responses", "/v1/responses", (filler) => `{"model":"test-model","instructions":"ins","input":[{"role":"user","content":"${filler}"}]}`, "ins".length],
-      ["responses with a text input, under a mounted gateway", "/mount/v1/responses", (filler) => `{"model":"test-model","input":"${filler}"}`, 0],
-    ];
-    for (const [what, path, bodyOf, counted] of cases) {
-      const scope = async (body: string): Promise<string | null> => {
-        const { salt, prefix } = await cacheScopeOf(path, body);
-        // The floor leaves the cache salt.
-        expect(salt, what).toBe(SPEC_SALT);
-        return prefix;
-      };
-      const under = bodyOf("x".repeat(MIN_PREFIX_PROMPT_BYTES - counted - 1));
-      expect(await scope(under), `${what}: under the floor`).toBeNull();
-      expect(await scope(bodyOf("x".repeat(MIN_PREFIX_PROMPT_BYTES - counted))), `${what}: at the floor`).toMatch(/^[0-9a-f]{64}$/);
-      expect(await scope(`{"prompt_cache_key":"key",${under.slice(1)}`), `${what}: with a key`).toMatch(/^[0-9a-f]{64}$/);
-      expect(await scope(`{"prompt_cache_key":"",${under.slice(1)}`), `${what}: with an empty key`).toBeNull();
-    }
-    // Members of another endpoint's request are not part of the prompt.
-    expect(await prefixOf(CHAT_PATH, `{"model":"test-model","prompt":"${long}","input":"${long}","messages":[{"role":"user","content":"hello"}]}`)).toBeNull();
-    // A prompt at the floor that names none of the covered fields has nothing to key on.
-    expect(await prefixOf(CHAT_PATH, `{"model":"test-model","messages":[{"role":"assistant","content":"${long}"}]}`)).toBeNull();
-  });
-});
-
-describe("rank", () => {
-  it("orders by rendezvous score for a prefix, moves the remembered host first, and shuffles without a prefix", async () => {
-    const hosts = ["a.example", "b.example", "c.example"];
-    const order = await rank(hosts, SPEC_PREFIX, undefined);
-    // The order the other SDKs compute for this prefix, so a conversation lands on the same replica from any of them.
-    expect(order).toEqual(["b.example", "a.example", "c.example"]);
-    expect(await rank(hosts, SPEC_PREFIX, order[2])).toEqual([order[2], order[0], order[1]]);
-    expect(await rank(hosts, SPEC_PREFIX, "unknown.example")).toEqual(order);
-    expect([...(await rank(hosts, "", undefined))].sort()).toEqual(hosts);
+    const nested = await shaped(CHAT_PATH, chat("", `,"tools":${"[".repeat(depth)}"x"${"]".repeat(depth)}`));
+    expect(membersOf(nested.hints).t).toBe(hint("t", lp("x")));
   });
 });
 
@@ -715,7 +613,7 @@ const THIRD = "00112233445566778899aabbccddeeff";
 describe("fetchReplica", () => {
   const nonce = new Uint8Array(32).fill(0x6e);
   const NONCE_HEX = "6e".repeat(32);
-  const caller: Caller = { model: "m", authorization: "Bearer key" };
+  const caller: Caller = { model: "m", authorization: "Bearer key", hints: "" };
   /** A gateway that answers each request with `respond`, recording what it was asked. */
   function gatewayAnswering(respond: (url: URL) => Response): { fetch: Fetch; asked: { url: string; headers: Headers; init: RequestInit | undefined }[] } {
     const asked: { url: string; headers: Headers; init: RequestInit | undefined }[] = [];
@@ -731,10 +629,10 @@ describe("fetchReplica", () => {
 
   it("asks the gateway with what it routes a request by, and reads the replica's label, entry and document from its answer", async () => {
     const mounted = gatewayAnswering(() => answer());
-    const picked = (await fetchReplica("https://gateway.example/mount/", caller, "prefix", nonce, ["a", "b.example:8443"], mounted.fetch)) as PickedReplica;
+    const picked = (await fetchReplica("https://gateway.example/mount/", { ...caller, hints: SPEC_HINTS }, nonce, ["a", "b.example:8443"], mounted.fetch)) as PickedReplica;
     expect(mounted.asked.map((a) => a.url)).toEqual([`https://gateway.example/mount/replica-attestation?nonce=${NONCE_HEX}&exclude=a,b.example%3A8443`]);
     const { headers, init } = mounted.asked[0]!;
-    expect([headers.get(MODEL_HEADER), headers.get("authorization"), headers.get(CACHE_PREFIX_HEADER)]).toEqual(["m", "Bearer key", "prefix"]);
+    expect([headers.get(MODEL_HEADER), headers.get("authorization"), headers.get(CACHE_HINTS_HEADER)]).toEqual(["m", "Bearer key", SPEC_HINTS]);
     // The SDK's identity headers, as on an attestation fetch, and none of the runtime's own credentials.
     expect([headers.get("tinfoil-sdk"), headers.get("tinfoil-sdk-version")]).toEqual(["tinfoil-js", SDK_VERSION]);
     expect([init?.method, init?.credentials, init?.redirect]).toEqual(["GET", "omit", "manual"]);
@@ -742,11 +640,11 @@ describe("fetchReplica", () => {
     expect(picked.entry).toEqual({ repo: "", project: "tinfoil-inference/m", hosts: [FIRST] });
     expect(new TextDecoder().decode(picked.document)).toBe("document");
 
-    // No credential is invented for a caller without one, and nothing is excluded before a replica failed.
+    // No credential or hints are invented for a request without them, and nothing is excluded before a replica failed.
     const root = gatewayAnswering(() => answer({ [SEAL_HEADER]: FIRST, [REPO_HEADER]: "tinfoilsh/m" }));
-    const bare = (await fetchReplica("https://gateway.example/", { model: "m", authorization: "" }, "", nonce, [], root.fetch)) as PickedReplica;
+    const bare = (await fetchReplica("https://gateway.example/", { model: "m", authorization: "", hints: "" }, nonce, [], root.fetch)) as PickedReplica;
     expect(root.asked[0]!.url).toBe(`https://gateway.example/replica-attestation?nonce=${NONCE_HEX}`);
-    expect([root.asked[0]!.headers.has("authorization"), root.asked[0]!.headers.has(CACHE_PREFIX_HEADER)]).toEqual([false, false]);
+    expect([root.asked[0]!.headers.has("authorization"), root.asked[0]!.headers.has(CACHE_HINTS_HEADER)]).toEqual([false, false]);
     expect(bare.entry).toEqual({ repo: "tinfoilsh/m", project: "", hosts: [FIRST] });
   });
 
@@ -761,7 +659,7 @@ describe("fetchReplica", () => {
       ["a label with a scheme", () => answer({ [SEAL_HEADER]: "https://replica.example" })],
     ];
     for (const [what, respond] of failures) {
-      await expect(fetchReplica("https://gateway.example/", caller, "", nonce, [], gatewayAnswering(respond).fetch), what).rejects.toBeInstanceOf(NetworkError);
+      await expect(fetchReplica("https://gateway.example/", caller, nonce, [], gatewayAnswering(respond).fetch), what).rejects.toBeInstanceOf(NetworkError);
     }
     // An error status is the gateway's answer in place of a replica: it comes back whole, whatever headers a replica's answer would need.
     const refusals: [number, Record<string, string>, string][] = [
@@ -771,7 +669,7 @@ describe("fetchReplica", () => {
       [500, {}, ""],
     ];
     for (const [status, headers, body] of refusals) {
-      const refused = await fetchReplica("https://gateway.example/", caller, "", nonce, [], gatewayAnswering(() => new Response(body, { status, headers })).fetch);
+      const refused = await fetchReplica("https://gateway.example/", caller, nonce, [], gatewayAnswering(() => new Response(body, { status, headers })).fetch);
       expect(refused, String(status)).toBeInstanceOf(Response);
       const got = refused as Response;
       expect([got.status, Object.keys(headers).map((name) => [name, got.headers.get(name)]), await got.text()], String(status)).toEqual([status, Object.entries(headers), body]);
@@ -784,12 +682,12 @@ describe("fetchReplica", () => {
     const unreachable: Fetch = async () => {
       throw new TypeError("fetch failed");
     };
-    await expect(fetchReplica("https://gateway.example/", caller, "", nonce, [], unreachable)).rejects.toBeInstanceOf(NetworkError);
-    await expect(fetchReplica("https://gateway.example/", caller, "", nonce.subarray(0, 8), [], gatewayAnswering(() => answer()).fetch)).rejects.toBeInstanceOf(ConfigurationError);
+    await expect(fetchReplica("https://gateway.example/", caller, nonce, [], unreachable)).rejects.toBeInstanceOf(NetworkError);
+    await expect(fetchReplica("https://gateway.example/", caller, nonce.subarray(0, 8), [], gatewayAnswering(() => answer()).fetch)).rejects.toBeInstanceOf(ConfigurationError);
     // A fetch that the caller's signal stops rejects with the caller's reason, in no category.
     const stalled: Fetch = (_input, init) => new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
     const controller = new AbortController();
-    const stopped = fetchReplica("https://gateway.example/", caller, "", nonce, [], stalled, controller.signal);
+    const stopped = fetchReplica("https://gateway.example/", caller, nonce, [], stalled, controller.signal);
     const reason = new Error("gave up");
     controller.abort(reason);
     await expect(stopped).rejects.toBe(reason);
@@ -801,7 +699,7 @@ describe("fetchReplica", () => {
       for (const status of [301, 302, 303, 307, 308]) {
         // An answer that would pass, were the redirect followed to it.
         const g = gatewayAnswering((url) => (url.pathname === "/replica-attestation" && url.origin === "https://gateway.example" ? answer({ location }, status) : answer()));
-        const redirected = fetchReplica("https://gateway.example/", caller, "prefix", nonce, [], g.fetch);
+        const redirected = fetchReplica("https://gateway.example/", caller, nonce, [], g.fetch);
         await expect(redirected, `${status} to ${location}`).rejects.toBeInstanceOf(NetworkError);
         await expect(redirected, `${status} to ${location}`).rejects.toThrow(/redirected/);
         // Nothing is sent to the redirect's target.
@@ -810,79 +708,30 @@ describe("fetchReplica", () => {
     }
     // A browser hides a redirect behind an opaque response, which is refused as well.
     const hidden = gatewayAnswering(() => ({ type: "opaqueredirect", status: 0, headers: new Headers(), body: null }) as unknown as Response);
-    await expect(fetchReplica("https://gateway.example/", caller, "", nonce, [], hidden.fetch)).rejects.toBeInstanceOf(NetworkError);
+    await expect(fetchReplica("https://gateway.example/", caller, nonce, [], hidden.fetch)).rejects.toBeInstanceOf(NetworkError);
     expect(hidden.asked).toHaveLength(1);
   });
 });
 
-describe("Routes", () => {
-  const replica = (host: string) => ({ host, ref: "tinfoil-inference/m", model: "m" });
-
-  it("keeps a caller under a digest of its credential and model, not under the credential", async () => {
-    const caller: Caller = { model: "m", authorization: "Bearer secret-api-key" };
-    const key = await callerKey(caller);
-    // SHA-256 of the header, a NUL and the model, recomputed with Node's own primitive.
-    expect(key).toBe(createHash("sha256").update("Bearer secret-api-key\0m").digest("hex"));
-    expect(key).not.toContain("secret-api-key");
-    expect(await callerKey({ ...caller })).toBe(key);
+describe("memoryKey", () => {
+  it("is a request's model and its cache hints without the size of its body, and the model alone without hints", () => {
+    const caller: Caller = { model: "m", authorization: "Bearer one", hints: SPEC_HINTS };
+    const key = memoryKey(caller);
+    // A later turn of a conversation has a larger body, and any credential may send it.
+    expect(memoryKey({ ...caller, hints: SPEC_HINTS.replace("n=174", "n=9000") })).toBe(key);
+    expect(memoryKey({ ...caller, authorization: "Bearer two" })).toBe(key);
+    expect(memoryKey({ ...caller, authorization: "" })).toBe(key);
+    expect(key).not.toContain("n=");
     const others: Caller[] = [
-      { model: "m", authorization: "Bearer other-api-key" },
-      { model: "other", authorization: "Bearer secret-api-key" },
-      { model: "m", authorization: "" },
-      // The model can't pass for a part of the header.
-      { model: "api-key\0m", authorization: "Bearer secret-" },
+      { ...caller, model: "other" },
+      { ...caller, hints: "" },
+      { ...caller, hints: SPEC_HINTS.replace("k=5", "k=6") },
+      { ...caller, hints: `v=1; ${P}; n=174` },
+      // The model can't pass for a part of the hints.
+      { ...caller, model: `m\0v=1; ${P}`, hints: "" },
     ];
-    expect(new Set([key, ...(await Promise.all(others.map(callerKey)))]).size).toBe(others.length + 1);
-  });
-
-  it("keeps a bounded number of replicas for a caller, giving up the oldest", async () => {
-    const routes = new Routes();
-    const caller = await callerKey({ model: "m", authorization: "" });
-    for (let i = 0; i <= MAX_CALLER_REPLICAS; i++) routes.learn(caller, replica(`r${i}.example`));
-    // A replica that is already known takes no second place.
-    routes.learn(caller, replica("r1.example"));
-    const known = routes.of(caller).map((r) => r.host);
-    expect(known).toHaveLength(MAX_CALLER_REPLICAS);
-    expect(known[0]).toBe("r1.example");
-    expect(known[known.length - 1]).toBe(`r${MAX_CALLER_REPLICAS}.example`);
-    routes.forget(caller, replica("r1.example"));
-    expect(routes.of(caller).map((r) => r.host)).not.toContain("r1.example");
-    // The same label under another reference is another replica.
-    routes.learn(caller, { ...replica("r2.example"), ref: "tinfoil-inference/other" });
-    expect(routes.of(caller).filter((r) => r.host === "r2.example")).toHaveLength(2);
-  });
-
-  it("keeps each caller's replicas apart, and a bounded number of callers, giving up one for a new one", async () => {
-    const routes = new Routes();
-    const callers = await Promise.all(Array.from({ length: MAX_CALLERS + 1 }, (_, i) => callerKey({ model: "m", authorization: `Bearer ${i}` })));
-    routes.learn(callers[0]!, replica("first.example"));
-    expect(routes.of(await callerKey({ model: "other", authorization: "Bearer 0" }))).toEqual([]);
-    expect(routes.of(await callerKey({ model: "m", authorization: "" }))).toEqual([]);
-    // A caller without a replica left takes no place in the table.
-    const gone = await callerKey({ model: "gone", authorization: "" });
-    routes.learn(gone, replica("gone.example"));
-    routes.forget(gone, replica("gone.example"));
-    for (let i = 1; i < MAX_CALLERS; i++) routes.learn(callers[i]!, replica("r.example"));
-    expect(routes.of(callers[0]!)).toHaveLength(1);
-    routes.learn(callers[MAX_CALLERS]!, replica("r.example"));
-    const kept = callers.map((caller) => routes.of(caller).length).reduce((total, n) => total + n, 0);
-    expect(kept).toBe(MAX_CALLERS);
-    expect(routes.of(callers[MAX_CALLERS]!)).toHaveLength(1);
-  });
-
-  it("gives a replica up for every caller, and leaves each caller its other replicas", async () => {
-    const routes = new Routes();
-    const [one, two, three] = await Promise.all(["Bearer 1", "Bearer 2", "Bearer 3"].map((authorization) => callerKey({ model: "m", authorization })));
-    routes.learn(one!, replica("given.example"));
-    routes.learn(two!, replica("kept.example"));
-    routes.learn(two!, replica("given.example"));
-    routes.learn(three!, replica("kept.example"));
-    routes.giveUp(replica("given.example"));
-    expect([one, two, three].map((caller) => routes.of(caller!).map((r) => r.host))).toEqual([[], ["kept.example"], ["kept.example"]]);
-    // The same label under another reference is another replica, which stays.
-    routes.learn(one!, { ...replica("kept.example"), ref: "tinfoil-inference/other" });
-    routes.giveUp(replica("kept.example"));
-    expect([one, two, three].map((caller) => routes.of(caller!).length)).toEqual([1, 0, 0]);
+    expect(new Set([key, ...others.map(memoryKey)]).size).toBe(others.length + 1);
+    expect(memoryKey({ model: "m", authorization: "", hints: "" })).toBe(memoryKey({ model: "m", authorization: "Bearer one", hints: "" }));
   });
 });
 
@@ -899,15 +748,15 @@ describe("GatewayTransport", () => {
   const documentsNamingHosts: Fetch = async (input) => new Response(enclaveOf(input));
 
   /** A gateway that forwards a sealed request to the replica the enclave header names, or answers 412 naming another replica when `reroute` says so. */
-  function gateway(reroute: (seal: string, enclave: string) => string | undefined = () => undefined): { fetch: Fetch; seen: { seal: string; enclave: string; model: string; prefix: string }[] } {
-    const seen: { seal: string; enclave: string; model: string; prefix: string }[] = [];
+  function gateway(reroute: (seal: string, enclave: string) => string | undefined = () => undefined): { fetch: Fetch; seen: { seal: string; enclave: string; model: string; hints: string }[] } {
+    const seen: { seal: string; enclave: string; model: string; hints: string }[] = [];
     return {
       seen,
       fetch: async (input, init) => {
         const request = new Request(input, init);
         const seal = request.headers.get(SEAL_HEADER) ?? "";
         const enclave = request.headers.get("x-tinfoil-enclave-url") ?? "";
-        seen.push({ seal, enclave, model: request.headers.get(MODEL_HEADER) ?? "", prefix: request.headers.get(CACHE_PREFIX_HEADER) ?? "" });
+        seen.push({ seal, enclave, model: request.headers.get(MODEL_HEADER) ?? "", hints: request.headers.get(CACHE_HINTS_HEADER) ?? "" });
         const routed = reroute(seal, enclave);
         if (routed !== undefined) return new Response(null, { status: 412, headers: { [SEAL_HEADER]: routed } });
         const replica = peers.get(new URL(enclave).host);
@@ -996,8 +845,8 @@ describe("GatewayTransport", () => {
     expect(catalogReads).toBe(1);
   });
 
-  it("verifies replicas in rank order until one passes, and seals only to that one", async () => {
-    const order = await rank(HOSTS, SPEC_PREFIX, undefined);
+  it("verifies a catalog's replicas in its order until one passes, and seals only to that one", async () => {
+    const order = HOSTS;
     const verified: string[] = [];
     const reported: [string, boolean][] = [];
     const g = gateway();
@@ -1015,7 +864,7 @@ describe("GatewayTransport", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ path: "/v1/chat/completions", host: order[2], sealed: true });
     expect([...new Set(verified)]).toEqual(order);
-    expect(g.seen).toEqual([{ seal: order[2], enclave: `https://${order[2]}`, model: MODEL, prefix: SPEC_PREFIX }]);
+    expect(g.seen).toEqual([{ seal: order[2], enclave: `https://${order[2]}`, model: MODEL, hints: SPEC_HINTS }]);
     // Every replica tried keeps its own last attempt: the two that failed their fetch, and the one sealed to.
     const attempts = t.replicas();
     expect(attempts.map((r) => r.host)).toEqual([...order].sort());
@@ -1031,6 +880,10 @@ describe("GatewayTransport", () => {
     }
     // Each attempt is reported with its replica's host: a failed fetch and its retry for each failing replica, then the pass.
     expect(reported).toEqual([...order.slice(0, 2).flatMap((h) => [[h, false], [h, false]]), [order[2], true]]);
+    // The request's next turn goes to the replica that passed, which is remembered for it, before the hosts that failed.
+    const fetched = verified.length;
+    const turn = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY.replace("]}", ',{"role":"assistant","content":"hi"}]}'), headers: { "content-type": "application/json" } });
+    expect([turn.status, g.seen[g.seen.length - 1]!.seal, verified.length]).toEqual([200, order[2], fetched]);
   });
 
   it("seals to the replica's own key, so a body sealed under another replica's key is rejected by the peer", async () => {
@@ -1041,8 +894,8 @@ describe("GatewayTransport", () => {
     expect(g.seen.map((s) => s.enclave)).toEqual(["https://b.example", "https://b.example"]);
   });
 
-  it("follows a reroute to a verified replica, remembers it for the prefix, and gives up after the limit", async () => {
-    const order = await rank(HOSTS, SPEC_PREFIX, undefined);
+  it("follows a reroute to a verified replica, remembers it for the request's model and hints, and gives up after the limit", async () => {
+    const order = HOSTS;
     let reroutes = 0;
     const g = gateway((seal) => (seal === order[0] && reroutes++ < 1 ? order[1] : undefined));
     const t = transport({ policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())), gatewayFetch: g.fetch });
@@ -1062,28 +915,35 @@ describe("GatewayTransport", () => {
     expect(res.status).toBe(412);
   });
 
-  it("sends a prompt under the floor to any replica, and a prompt at the floor to its prefix's replica", async () => {
-    const REQUESTS = 32;
-    /** The replica that a new client seals a chat request with `prompt` to, and the request's cache prefix. */
-    const sealedTo = async (prompt: string): Promise<{ host: string; prefix: string }> => {
-      const g = gateway();
-      const t = transport({ policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())), gatewayFetch: g.fetch });
-      const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: `{"model":"${MODEL}","messages":[{"role":"user","content":"${prompt}"}]}`, headers: { "content-type": "application/json" } });
+  it("answers a request that it remembers no replica for from the catalog's hosts in their order, whatever the credential", async () => {
+    const documents: string[] = [];
+    const g = gateway((seal) => (seal === "a.example" && moved ? "c.example" : undefined));
+    let moved = false;
+    const t = transport({
+      policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())),
+      gatewayFetch: g.fetch,
+      documentFetch: async (input) => {
+        // A request for a replica is no attestation fetch: with a catalog the gateway is never asked for one.
+        expect(new URL(String(input)).pathname).toBe("/.well-known/tinfoil-attestation");
+        documents.push(enclaveOf(input));
+        return new Response(enclaveOf(input));
+      },
+    });
+    const chat = async (content: string, authorization?: string): Promise<string> => {
+      const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: `{"model":"${MODEL}","messages":[{"role":"user","content":"${content}"}]}`, headers: { "content-type": "application/json", ...(authorization === undefined ? {} : { authorization }) } });
       expect(res.status).toBe(200);
-      return { host: g.seen[0]!.seal, prefix: g.seen[0]!.prefix };
+      return g.seen[g.seen.length - 1]!.seal;
     };
-    const picked = new Set<string>();
-    for (let i = 0; i < REQUESTS; i++) {
-      const { host, prefix } = await sealedTo("hello");
-      expect(prefix).toBe("");
-      picked.add(host);
-    }
-    expect(picked.size).toBeGreaterThan(1);
-    for (let i = 0; i < REQUESTS; i++) {
-      const { host, prefix } = await sealedTo("x".repeat(MIN_PREFIX_PROMPT_BYTES));
-      expect(prefix).toMatch(/^[0-9a-f]{64}$/);
-      expect(host).toBe((await rank(HOSTS, prefix, undefined))[0]);
-    }
+    // Every request without a remembered replica takes the entry's first host.
+    for (const [content, authorization] of [["one", "Bearer one"], ["two", "Bearer two"], ["three", undefined]] as const) expect(await chat(content, authorization)).toBe("a.example");
+    expect(documents).toEqual(["a.example"]);
+    // A request that the gateway moves stays on the replica that it was moved to, and the others stay where they were.
+    moved = true;
+    expect(await chat("one", "Bearer one")).toBe("c.example");
+    moved = false;
+    expect(await chat("one", "Bearer other")).toBe("c.example");
+    expect(await chat("two")).toBe("a.example");
+    expect(documents).toEqual(["a.example", "c.example"]);
   });
 
   it("keeps a bounded number of replicas with a catalog too, and verifies again one that it gave up", async () => {
@@ -1110,8 +970,8 @@ describe("GatewayTransport", () => {
     expect(t.replicas()).toHaveLength(MAX_REPLICAS);
   });
 
-  it("verifies a model's replicas in a fixed order on demand", async () => {
-    const order = await rank(HOSTS, MODEL, undefined);
+  it("verifies a model's replicas in the catalog's order on demand", async () => {
+    const order = HOSTS;
     const attempts: string[] = [];
     const pins: Pin[] = [];
     const t = transport({
@@ -1134,7 +994,7 @@ describe("GatewayTransport", () => {
     expect(pins).toEqual([{ repo: "tinfoilsh/test@v1", project: "" }]);
     await t.ensureVerified(MODEL);
     expect(pins).toHaveLength(1);
-    expect(t.replicas()[0]).toMatchObject({ host: order[1], reference: "tinfoilsh/test@v1", pinnedModel: MODEL, models: [] });
+    expect(t.replicas().find((r) => r.host === order[1])).toMatchObject({ reference: "tinfoilsh/test@v1", pinnedModel: MODEL, models: [] });
     await expect(t.ensureVerified("unlisted")).rejects.toBeInstanceOf(ConfigurationError);
     const aborted = new AbortController();
     aborted.abort(new Error("stop"));
@@ -1151,7 +1011,7 @@ describe("GatewayTransport", () => {
      */
     async function reverifying(): Promise<{ t: GatewayTransport; first: string; second: string; fetches: Map<string, number>; fail: (host: string, n: number) => "network" | "attestation" | undefined; now: { ms: number } }> {
       const hosts = HOSTS.slice(0, 2);
-      const [first, second] = (await rank(hosts, MODEL, undefined)) as [string, string];
+      const [first, second] = hosts as [string, string];
       const fetches = new Map<string, number>();
       const state = { t: undefined as unknown as GatewayTransport, first, second, fetches, fail: (_host: string, _n: number): "network" | "attestation" | undefined => undefined, now: { ms: Date.now() } };
       const tagged = {
@@ -1446,7 +1306,7 @@ describe("GatewayTransport", () => {
     interface Pick {
       readonly model: string | null;
       readonly authorization: string | null;
-      readonly prefix: string | null;
+      readonly hints: string | null;
       readonly exclude: string | null;
       readonly nonce: string | null;
     }
@@ -1531,7 +1391,7 @@ describe("GatewayTransport", () => {
             return new Response(enclaveOf(input));
           }
           const headers = new Headers(init?.headers);
-          state.picks.push({ model: headers.get(MODEL_HEADER), authorization: headers.get("authorization"), prefix: headers.get(CACHE_PREFIX_HEADER), exclude: url.searchParams.get("exclude"), nonce: url.searchParams.get("nonce") });
+          state.picks.push({ model: headers.get(MODEL_HEADER), authorization: headers.get("authorization"), hints: headers.get(CACHE_HINTS_HEADER), exclude: url.searchParams.get("exclude"), nonce: url.searchParams.get("nonce") });
           const declined = state.decline();
           if (declined !== undefined) return declined;
           const answer = state.picks.length;
@@ -1541,11 +1401,11 @@ describe("GatewayTransport", () => {
           return new Response(label, { headers: { [SEAL_HEADER]: label, ...entry } });
         },
       });
-      /** Sends a request for the model with the credential and the cache prefix, and returns the label of the replica that answered it. */
-      const request = async (authorization: string, prefix: string): Promise<string> => {
+      /** Sends a request for the model with the credential and the cache hints, which a caller may set on a request that carries no scope, and returns the label of the replica that answered it. */
+      const request = async (authorization: string, hints: string): Promise<string> => {
         const headers = new Headers({ [MODEL_HEADER]: MODEL });
         if (authorization !== "") headers.set("authorization", authorization);
-        if (prefix !== "") headers.set(CACHE_PREFIX_HEADER, prefix);
+        if (hints !== "") headers.set(CACHE_HINTS_HEADER, hints);
         const res = await t.fetch("https://gateway.example/v1/files", { headers });
         expect(res.status).toBe(200);
         return ((await res.json()) as { host: string }).host;
@@ -1568,7 +1428,7 @@ describe("GatewayTransport", () => {
           expect(sent.url).toBe(target);
           expect(sent.headers.get("authorization")).toBe(authorization ?? null);
           // Nothing is sealed, so no replica is named, and nothing routes the request.
-          for (const header of [SEAL_HEADER, MODEL_HEADER, CACHE_PREFIX_HEADER, "x-tinfoil-enclave-url", "ehbp-encapsulated-key"]) expect(sent.headers.has(header), header).toBe(false);
+          for (const header of [SEAL_HEADER, MODEL_HEADER, CACHE_HINTS_HEADER, "x-tinfoil-enclave-url", "ehbp-encapsulated-key"]) expect(sent.headers.has(header), header).toBe(false);
         }
       }
       expect(p.listed).toHaveLength(4);
@@ -1621,40 +1481,82 @@ describe("GatewayTransport", () => {
       expect([p.listed, p.urls, p.picks, p.g.seen]).toEqual([[], [], [], []]);
     });
 
-    it("asks the gateway for a caller's first replica, verifies it from the answer's document, and seals to it", async () => {
+    it("asks the gateway for the replica of a request that it remembers none for, verifies it from the answer's document, and seals to it", async () => {
       const p = await picking([FIRST]);
-      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      const HINTS = `v=1; ${P}; k=51bdb59471bd66de059ebb31078d37a3`;
+      expect(await p.request("Bearer one", `${HINTS}; n=100`)).toBe(FIRST);
       // The gateway is asked with what it routes a request by.
-      expect(p.picks).toEqual([{ model: MODEL, authorization: "Bearer one", prefix: "prefix", exclude: null, nonce: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+      expect(p.picks).toEqual([{ model: MODEL, authorization: "Bearer one", hints: `${HINTS}; n=100`, exclude: null, nonce: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
       // The replica is verified from the document that came with its label, for the nonce that the gateway was asked with, under the policy resolved from what the answer names.
       expect(p.verified).toEqual([{ label: FIRST, pin: { repo: "tinfoilsh/test", project: "" } }]);
       expect(p.nonces).toEqual([p.picks[0]!.nonce]);
       expect(p.relayed).toEqual([]);
-      expect(p.g.seen).toEqual([{ seal: FIRST, enclave: `https://${FIRST}`, model: MODEL, prefix: "prefix" }]);
+      expect(p.g.seen).toEqual([{ seal: FIRST, enclave: `https://${FIRST}`, model: MODEL, hints: `${HINTS}; n=100` }]);
 
-      // A caller with a replica asks for no other, whatever the prefix.
-      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
-      expect(await p.request("Bearer one", "another prefix")).toBe(FIRST);
-      expect(await p.request("Bearer one", "")).toBe(FIRST);
+      // A later turn has the same hints and a larger body: it goes to the remembered replica, whatever its credential.
+      expect(await p.request("Bearer one", `${HINTS}; n=2000`)).toBe(FIRST);
+      expect(await p.request("Bearer two", `${HINTS}; n=3000`)).toBe(FIRST);
+      expect(await p.request("", `${HINTS}; n=4000`)).toBe(FIRST);
       expect(p.picks).toHaveLength(1);
 
-      // Each credential is given its own replicas; a replica that already verified is not verified again.
-      expect(await p.request("Bearer two", "prefix")).toBe(FIRST);
-      expect(p.picks[1]).toMatchObject({ model: MODEL, authorization: "Bearer two", prefix: "prefix" });
+      // Other hints are another request to remember a replica for; a replica that already verified is not verified again.
+      expect(await p.request("Bearer one", `${HINTS.replace("k=5", "k=6")}; n=100`)).toBe(FIRST);
+      expect(await p.request("Bearer one", "")).toBe(FIRST);
+      expect(p.picks.slice(1)).toMatchObject([{ model: MODEL, authorization: "Bearer one", hints: `${HINTS.replace("k=5", "k=6")}; n=100` }, { model: MODEL, authorization: "Bearer one", hints: null }]);
       expect(p.verifications(FIRST)).toBe(1);
 
-      // Without a request there is no credential and no prefix to ask with.
+      // A verification that no request started has no credential and no hints to ask with, and uses the replica remembered for the model alone.
       expect(tagOf(await p.t.ensureVerified(MODEL))).toBe(FIRST);
-      expect(p.picks[2]).toMatchObject({ model: MODEL, authorization: null, prefix: null, exclude: null });
-      await p.t.ensureVerified(MODEL);
       expect(await p.request("", "")).toBe(FIRST);
       expect(p.picks).toHaveLength(3);
       expect(new Set(p.picks.map((pick) => pick.nonce)).size).toBe(3);
+      const unprompted = await picking([FIRST]);
+      await unprompted.t.ensureVerified(MODEL);
+      expect(unprompted.picks).toMatchObject([{ model: MODEL, authorization: null, hints: null, exclude: null }]);
 
       // A label is never resolved or connected to: everything went to the gateway.
       expect(p.urls.length).toBeGreaterThan(0);
       expect([...new Set(p.urls.map((url) => new URL(url).origin))]).toEqual(["https://gateway.example"]);
       expect(p.t.replicas()).toMatchObject([{ host: FIRST, reference: "tinfoilsh/test", pinnedModel: MODEL, models: [MODEL] }]);
+    });
+
+    it("remembers a replica for the hints that the client derives, across the turns of a conversation", async () => {
+      const p = await picking([FIRST]);
+      const turn = async (messages: string, authorization: string): Promise<void> => {
+        const res = await p.t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: `{"model":"${MODEL}","messages":[${messages}]}`, headers: { "content-type": "application/json", authorization } });
+        expect(res.status).toBe(200);
+      };
+      const first = '{"role":"user","content":"hello"}';
+      await turn(first, "Bearer one");
+      await turn(`${first},{"role":"assistant","content":"hi"},{"role":"user","content":"and then?"}`, "Bearer one");
+      await turn(`${first},{"role":"assistant","content":"hi"}`, "Bearer two");
+      // One request for a replica, with the first turn's hints; the later turns differ from it in the size alone.
+      expect(p.picks.map((pick) => pick.hints)).toEqual([`v=1; ${P}; ${HELLO}; n=69`]);
+      expect(p.g.seen.map((seen) => seen.hints.replace(/; n=\d+$/, ""))).toEqual(Array(3).fill(`v=1; ${P}; ${HELLO}`));
+      expect(new Set(p.g.seen.map((seen) => seen.hints)).size).toBe(3);
+      // Another first user message is another conversation.
+      await turn('{"role":"user","content":"goodbye"}', "Bearer one");
+      expect(p.picks).toHaveLength(2);
+    });
+
+    it("remembers a bounded number of requests' replicas, and gives up the one used least recently", async () => {
+      const p = await picking([FIRST]);
+      const hintsOf = (i: number): string => `v=1; p=${i}; n=1`;
+      for (let i = 0; i < MAX_REMEMBERED; i++) await p.request("", hintsOf(i));
+      expect(p.picks).toHaveLength(MAX_REMEMBERED);
+      // The first is used again, so the second is now the one used least recently.
+      await p.request("", hintsOf(0));
+      expect(p.picks).toHaveLength(MAX_REMEMBERED);
+      // One more than the bound: the second is given up for it, and asks the gateway again when it comes back.
+      await p.request("", hintsOf(MAX_REMEMBERED));
+      await p.request("", hintsOf(0));
+      await p.request("", hintsOf(MAX_REMEMBERED));
+      expect(p.picks).toHaveLength(MAX_REMEMBERED + 1);
+      await p.request("", hintsOf(1));
+      expect(p.picks).toHaveLength(MAX_REMEMBERED + 2);
+      expect(p.picks[p.picks.length - 1]!.hints).toBe(hintsOf(1));
+      // The replica itself stayed verified throughout.
+      expect(p.verifications(FIRST)).toBe(1);
     });
 
     it("returns the gateway's error answer to a request for a replica as the request's response, and verifies and seals nothing", async () => {
@@ -1742,24 +1644,25 @@ describe("GatewayTransport", () => {
       expect([p.urls, p.picks, p.g.seen]).toEqual([[], [], []]);
     });
 
-    it("keeps the replicas that the gateway moves a caller to", async () => {
+    it("remembers the replica that the gateway moves a request to in place of the other", async () => {
       const p = await picking([FIRST]);
       p.reroute = (seal) => (seal === FIRST ? SECOND : undefined);
-      expect(await p.request("Bearer one", "moved")).toBe(SECOND);
+      expect(await p.request("Bearer one", "v=1; p=moved; n=1")).toBe(SECOND);
       // The request is sealed again to the replica that the gateway names, whose document is relayed with its label.
       expect(p.g.seen.map((seen) => seen.seal)).toEqual([FIRST, SECOND]);
       expect(p.relayed).toEqual([SECOND]);
       expect(p.verifications(SECOND)).toBe(1);
 
       p.reroute = () => undefined;
-      // A prefix stays on the replica that it was moved to, and another goes to its own first of the replicas known.
-      expect(await p.request("Bearer one", "moved")).toBe(SECOND);
-      for (const prefix of ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"]) {
-        expect(await p.request("Bearer one", prefix), prefix).toBe((await rank([FIRST, SECOND], prefix, undefined))[0]);
-      }
-      // Replicas learned from the gateway's answers need no new request for one, and no new verification.
+      // The request's later turns are sealed to the replica that it was moved to, with no request for a replica and no new verification.
+      expect(await p.request("Bearer one", "v=1; p=moved; n=2")).toBe(SECOND);
+      expect(await p.request("Bearer two", "v=1; p=moved; n=3")).toBe(SECOND);
+      expect(p.g.seen.map((seen) => seen.seal)).toEqual([FIRST, SECOND, SECOND, SECOND]);
       expect(p.picks).toHaveLength(1);
       expect(p.verified).toHaveLength(2);
+      // Other hints were not moved: the gateway is asked for their replica.
+      expect(await p.request("Bearer one", "v=1; p=other; n=1")).toBe(FIRST);
+      expect(p.picks).toHaveLength(2);
     });
 
     it("passes through a 412 that names no other replica, and a 422 that names one, without verifying anything", async () => {
@@ -1783,13 +1686,14 @@ describe("GatewayTransport", () => {
       const p = await picking([FIRST]);
       p.broken.add(SECOND);
       p.reroute = (seal) => (seal === FIRST ? SECOND : undefined);
-      const moved = p.request("Bearer one", "moved");
+      const moved = p.request("Bearer one", "v=1; p=moved; n=1");
       await expect(moved).rejects.toBeInstanceOf(AttestationError);
       await expect(moved).rejects.toThrow(new RegExp(`following gateway route to enclave ${SECOND}`));
       expect(p.g.seen.map((seen) => seen.seal)).toEqual([FIRST]);
-      // The replica that failed is not one of the caller's.
+      // The replica that failed is not remembered for the request, which keeps the one that it had.
       p.reroute = () => undefined;
-      expect(await p.request("Bearer one", "moved")).toBe(FIRST);
+      expect(await p.request("Bearer one", "v=1; p=moved; n=1")).toBe(FIRST);
+      expect(p.picks).toHaveLength(1);
     });
 
     it("leaves a replica that fails verification out of the next answer, a bounded number of times", async () => {
@@ -1811,53 +1715,58 @@ describe("GatewayTransport", () => {
       expect(never.t.replicas()).toMatchObject([{ host: FIRST, current: undefined, models: [] }]);
     });
 
-    it("replaces a replica of a caller that no longer verifies", async () => {
+    it("forgets a remembered replica that no longer verifies, and asks for another", async () => {
       const p = await picking([FIRST, SECOND]);
-      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      const HINTS = "v=1; p=kept; n=1";
+      expect(await p.request("Bearer one", HINTS)).toBe(FIRST);
       p.broken.add(FIRST);
       // A verification that is still valid is not made again.
-      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      expect(await p.request("Bearer one", HINTS)).toBe(FIRST);
       p.now += 2 * 3_600_000;
       // A replica whose verification ran out and fails is given up for a new one.
-      expect(await p.request("Bearer one", "prefix")).toBe(SECOND);
+      expect(await p.request("Bearer one", HINTS)).toBe(SECOND);
       expect(p.relayed).toContain(FIRST);
       expect(p.picks).toHaveLength(2);
-      expect(await p.request("Bearer one", "prefix")).toBe(SECOND);
+      expect(await p.request("Bearer one", HINTS)).toBe(SECOND);
       expect(p.picks).toHaveLength(2);
+
+      // The entry is forgotten also when the gateway then names no replica: the next request asks at once, and tries the old one no more.
+      const q = await picking([FIRST]);
+      const send = (): Promise<Response> => q.t.fetch("https://gateway.example/v1/files", { headers: { [MODEL_HEADER]: MODEL, [CACHE_HINTS_HEADER]: HINTS } });
+      expect((await send()).status).toBe(200);
+      q.broken.add(FIRST);
+      q.now += 2 * 3_600_000;
+      q.decline = () => new Response("no healthy replica", { status: 503 });
+      expect((await send()).status).toBe(503);
+      const relayed = q.relayed.length;
+      expect(relayed).toBeGreaterThan(0);
+      expect((await send()).status).toBe(503);
+      expect([q.relayed.length, q.picks.length]).toEqual([relayed, 3]);
     });
 
-    it("tries each of a caller's replicas, also two that the gateway named by one label", async () => {
-      // Two first requests of one caller at once, between which the gateway names another project for the model.
+    it("tries two answers that name one label with different entries once each, under its own entry", async () => {
+      // The gateway names another project for the model in its second answer, under the label of the first.
       const p = await picking([FIRST], { modelPins: new Map(), entry: (answer) => ({ [PROJECT_HEADER]: `tinfoil-inference/${answer === 1 ? "one" : "two"}` }) });
-      let release = (): void => {};
-      p.held = new Promise<void>((resolve) => (release = resolve));
-      const both = [p.request("Bearer one", "prefix"), p.request("Bearer one", "prefix")];
-      for (let i = 0; i < 50 && p.picks.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 0));
-      release();
-      expect(await Promise.all(both)).toEqual([FIRST, FIRST]);
-      expect(p.t.replicas().map((r) => [r.host, r.reference])).toEqual([[FIRST, "tinfoil-inference/one"], [FIRST, "tinfoil-inference/two"]]);
-      // The first of the two no longer verifies: each is tried once, under its own entry, before the gateway is asked again.
       p.broken.add("tinfoil-inference/one");
-      p.now += 2 * 3_600_000;
-      const verified = p.verified.length;
-      expect(await p.request("Bearer one", "prefix")).toBe(FIRST);
+      expect(await p.request("Bearer one", "")).toBe(FIRST);
+      expect(p.picks.map((pick) => pick.exclude)).toEqual([null, FIRST]);
+      expect(p.verified.map((v) => [v.label, v.pin.project])).toEqual([[FIRST, "tinfoil-inference/one"], [FIRST, "tinfoil-inference/two"]]);
+      expect(p.t.replicas().map((r) => [r.host, r.reference, tagOf(r.current)])).toEqual([[FIRST, "tinfoil-inference/one", undefined], [FIRST, "tinfoil-inference/two", FIRST]]);
+      // The replica that verified is the one remembered.
+      expect(await p.request("Bearer one", "")).toBe(FIRST);
       expect(p.picks).toHaveLength(2);
-      // One attempt for the first, which fetches its document again after a failure, and one for the second.
-      expect(p.verified.slice(verified).map((v) => v.pin.project)).toEqual(["tinfoil-inference/one", "tinfoil-inference/one", "tinfoil-inference/two"]);
-      const [one, two] = p.t.replicas();
-      expect([one!.current, tagOf(two!.current)]).toEqual([undefined, FIRST]);
     });
 
-    it("keeps a bounded number of replicas, and gives up the one used least recently for every caller", async () => {
+    it("keeps a bounded number of replicas, and gives up the one used least recently with what it remembers of it", async () => {
       // One label serves every model here; a replica is a label under a reference for a model.
       const p = await picking([FIRST], { modelPins: new Map(), entry: { [PROJECT_HEADER]: "tinfoil-inference/test" } });
       const model = (i: number): string => `model-${i}`;
       const kept = (): string[] => p.t.replicas().map((r) => r.pinnedModel);
       const asCaller = async (i: number): Promise<void> => {
-        const res = await p.t.fetch("https://gateway.example/v1/files", { headers: { [MODEL_HEADER]: model(i), authorization: "Bearer one" } });
+        const res = await p.t.fetch("https://gateway.example/v1/files", { headers: { [MODEL_HEADER]: model(i), [CACHE_HINTS_HEADER]: "v=1; p=hinted; n=1" } });
         expect(res.status).toBe(200);
       };
-      // The second replica is known to two callers: one without a credential, and one with.
+      // The second replica is remembered twice: for its model alone, and for a request with hints.
       await p.t.ensureVerified(model(0));
       await p.t.ensureVerified(model(1));
       await asCaller(1);
@@ -1875,7 +1784,7 @@ describe("GatewayTransport", () => {
       // A replica that is kept needs nothing more.
       await p.t.ensureVerified(model(0));
       expect([p.picks.length, p.verified.length]).toEqual([picks, verified]);
-      // The one given up is gone from both of its callers: each asks the gateway again, and it is verified again, once.
+      // The one given up is remembered for neither request any more: each asks the gateway again, and it is verified again, once.
       await p.t.ensureVerified(model(1));
       expect([p.picks.length, p.verified.length]).toEqual([picks + 1, verified + 1]);
       await asCaller(1);
@@ -1933,7 +1842,7 @@ describe("GatewayTransport", () => {
         expect(res.status, what).toBe(200);
         expect(await res.json(), what).toMatchObject({ host: FIRST, sealed: true });
         expect(p.verified, what).toEqual([{ label: FIRST, pin }]);
-        expect(p.picks, what).toEqual([{ model: MODEL, authorization: SPEC_AUTHORIZATION, prefix: SPEC_PREFIX, exclude: null, nonce: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+        expect(p.picks, what).toEqual([{ model: MODEL, authorization: SPEC_AUTHORIZATION, hints: SPEC_HINTS, exclude: null, nonce: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
       }
     });
 

@@ -1,8 +1,8 @@
 /**
- * What a transport knows of a gateway that picks replicas itself: for each
- * caller, the replicas that the gateway named and that verified, and how the
- * gateway is asked for one. The gateway names a replica by a label, which
- * stands where a catalog's host stands and is never resolved or connected to.
+ * How a gateway that picks replicas itself is asked for one, and what a
+ * transport remembers a replica under. The gateway names a replica by a
+ * label, which stands where a catalog's host stands and is never resolved or
+ * connected to.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -11,8 +11,8 @@ import { ConfigurationError, messageOf, NetworkError, TinfoilError } from "../..
 import type { CatalogEntry, Fetch } from "../../options.js";
 import { SDK_NAME, SDK_VERSION } from "../../version.js";
 import { ATTESTATION_FETCH_TIMEOUT_MS, isAuthority, MAX_ATTESTATION_BYTES, readBounded, SDK_NAME_HEADER, SDK_VERSION_HEADER } from "../fetch.js";
-import { replicaKey, type Replica } from "./policy.js";
-import { CACHE_PREFIX_HEADER, MODEL_HEADER } from "./prepare.js";
+import { CACHE_HINTS_HEADER, SIZE_MEMBER } from "./cache-hints.js";
+import { MODEL_HEADER } from "./prepare.js";
 
 export const AUTHORIZATION_HEADER = "Authorization";
 export const SEAL_HEADER = "X-Tinfoil-Seal";
@@ -20,11 +20,9 @@ export const PROJECT_HEADER = "X-Tinfoil-Project";
 export const REPO_HEADER = "X-Tinfoil-Repo";
 /** The path of the replica attestation endpoint, under the gateway's URL. */
 export const REPLICA_ATTESTATION_PATH = "replica-attestation";
-/** How many callers' replicas a transport keeps. */
-export const MAX_CALLERS = 1024;
-/** How many replicas of one caller a transport keeps. */
-export const MAX_CALLER_REPLICAS = 64;
-/** How many replicas a transport keeps verification state for, whichever callers they belong to. */
+/** How many requests a transport remembers the replica of, each by its {@link memoryKey}. */
+export const MAX_REMEMBERED = 1024;
+/** How many replicas a transport keeps verification state for, whichever requests they are remembered for. */
 export const MAX_REPLICAS = 256;
 /** How many replicas a request asks the gateway for while each one fails verification. */
 export const MAX_PICK_ATTEMPTS = 3;
@@ -34,75 +32,28 @@ const LAST_ERROR_STATUS = 599;
 const NOT_FOUND_STATUS = 404;
 
 /**
- * Who a gateway picks replicas for: the requests for one model under one
- * `Authorization` header, which is "" for a request without one.
+ * What a gateway picks a replica by: a request's model, its `Authorization`
+ * header and its cache hints, each "" for a request without one.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
 export interface Caller {
   readonly model: string;
   readonly authorization: string;
+  readonly hints: string;
 }
 
 /**
- * What a caller's replicas are kept under: the SHA-256 digest, in hex, of
- * the caller's `Authorization` header and model, so that nothing keeps the
- * header itself after the request that carried it.
+ * What a transport remembers a request's replica under: the request's model
+ * and its cache hints without the size of its body, which grows with a
+ * conversation, and the model alone for a request without hints. The
+ * credential is no part of it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
-export async function callerKey(caller: Caller): Promise<string> {
-  // A header value holds no NUL, so the model starts after the first one.
-  const identity = new TextEncoder().encode(`${caller.authorization}\0${caller.model}`);
-  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", identity)));
-}
-
-/**
- * For each caller, by its {@link callerKey}, the replicas that the gateway
- * named and that verified.
- *
- * @experimental The gateway route is new; this API may change without a major version.
- */
-export class Routes {
-  /** Each caller's replicas, oldest first, with the callers in the order that they were first given one. */
-  readonly #known = new Map<string, readonly Replica[]>();
-
-  /** The replicas known for the caller of `key`. */
-  of(key: string): readonly Replica[] {
-    return this.#known.get(key) ?? [];
-  }
-
-  /**
-   * Adds `replica` to the replicas known for the caller of `key`. A full
-   * table gives up the replicas of its oldest caller, and a caller's full
-   * list its oldest replica.
-   */
-  learn(key: string, replica: Replica): void {
-    const known = this.of(key);
-    if (known.some((r) => replicaKey(r) === replicaKey(replica))) return;
-    if (known.length === 0 && this.#known.size >= MAX_CALLERS) {
-      for (const oldest of this.#known.keys()) {
-        this.#known.delete(oldest);
-        break;
-      }
-    }
-    this.#known.set(key, [...known.slice(known.length >= MAX_CALLER_REPLICAS ? 1 : 0), replica]);
-  }
-
-  /** Drops `replica` from the replicas known for the caller of `key`; a caller with none left takes no place in the table. */
-  forget(key: string, replica: Replica): void {
-    const rest = this.of(key).filter((r) => replicaKey(r) !== replicaKey(replica));
-    if (rest.length === 0) this.#known.delete(key);
-    else this.#known.set(key, rest);
-  }
-
-  /** Drops `replica` from the replicas known for every caller. */
-  giveUp(replica: Replica): void {
-    const given = replicaKey(replica);
-    for (const [key, known] of this.#known) {
-      if (known.some((r) => replicaKey(r) === given)) this.forget(key, replica);
-    }
-  }
+export function memoryKey(caller: Caller): string {
+  // A header value holds no NUL, so the hints start after the first one.
+  return `${caller.model}\0${caller.hints.split(SIZE_MEMBER, 1)[0]}`;
 }
 
 /**
@@ -134,10 +85,10 @@ export function replicaAttestationURL(baseURL: string, nonce: Uint8Array, exclud
 }
 
 /**
- * Asks the gateway at `baseURL` for a replica for `caller`'s request with
- * `prefix`, leaving out the replicas labeled in `exclude`, within the time
+ * Asks the gateway at `baseURL` for a replica for `caller`'s request,
+ * leaving out the replicas labeled in `exclude`, within the time
  * and size bounds of an attestation fetch. The request carries the model,
- * the caller's `Authorization` header and the cache prefix, each when there
+ * the caller's `Authorization` header and its cache hints, each when there
  * is one, and the SDK's identity headers, and no cookies or other
  * credentials of the runtime's. Because it carries the caller's credential,
  * a redirect of it is never followed: nothing is sent to the redirect's
@@ -155,12 +106,12 @@ export function replicaAttestationURL(baseURL: string, nonce: Uint8Array, exclud
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
-export async function fetchReplica(baseURL: string, caller: Caller, prefix: string, nonce: Uint8Array, exclude: readonly string[], fetchImpl: Fetch, signal?: AbortSignal): Promise<PickedReplica | Response> {
+export async function fetchReplica(baseURL: string, caller: Caller, nonce: Uint8Array, exclude: readonly string[], fetchImpl: Fetch, signal?: AbortSignal): Promise<PickedReplica | Response> {
   if (nonce.length !== NONCE_SIZE) throw new ConfigurationError(`nonce must be ${NONCE_SIZE} bytes, got ${nonce.length}`);
   const target = replicaAttestationURL(baseURL, nonce, exclude);
   const headers: Record<string, string> = { [MODEL_HEADER]: caller.model, [SDK_NAME_HEADER]: SDK_NAME, [SDK_VERSION_HEADER]: SDK_VERSION };
   if (caller.authorization !== "") headers[AUTHORIZATION_HEADER] = caller.authorization;
-  if (prefix !== "") headers[CACHE_PREFIX_HEADER] = prefix;
+  if (caller.hints !== "") headers[CACHE_HINTS_HEADER] = caller.hints;
   const timeout = AbortSignal.timeout(ATTESTATION_FETCH_TIMEOUT_MS);
   const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
   try {
