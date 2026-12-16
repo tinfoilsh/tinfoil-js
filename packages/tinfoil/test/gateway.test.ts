@@ -955,6 +955,29 @@ describe("GatewayTransport", () => {
     for (let turn = 0; turn < 4; turn++) expect(await chat("conversation 0")).toBe(moved);
   });
 
+  it("tries a host that a catalog lists more than once only once for a request", async () => {
+    const TIMES = 8;
+    const CLIENTS = 12;
+    /** The attestation fetches of one failed verification: the fetch and its retry. */
+    const FETCHES = 2;
+    for (let client = 0; client < CLIENTS; client++) {
+      const fetched: string[] = [];
+      const t = transport({
+        policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())),
+        gatewayFetch: gateway().fetch,
+        catalog: () => catalogOf({ [MODEL]: { repo: "tinfoilsh/test", hosts: [...Array<string>(TIMES).fill("a.example"), "b.example"] } }),
+        documentFetch: async (input) => {
+          const host = enclaveOf(input);
+          fetched.push(host);
+          return host === "b.example" ? new Response(host) : new Response("no", { status: 503 });
+        },
+      });
+      const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: `{"model":"${MODEL}"}`, headers: { "content-type": "application/json" } });
+      expect(res.status).toBe(200);
+      expect(fetched.filter((host) => host === "a.example").length).toBeLessThanOrEqual(FETCHES);
+    }
+  });
+
   it("keeps a bounded number of replicas with a catalog too, and verifies again one that it gave up", async () => {
     const models = Array.from({ length: MAX_REPLICAS + 1 }, (_, i) => `model-${i}`);
     let documents = 0;

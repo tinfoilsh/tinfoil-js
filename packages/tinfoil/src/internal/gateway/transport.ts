@@ -449,9 +449,9 @@ export function replicaChain(keyed: Fetch, host: string, baseURL: string): Fetch
   return withReplay(withEnclaveURL(keyed, host, baseURL), isKeyRejection);
 }
 
-/** `hosts` in a random order, behind `first` when it is one of them. */
+/** Each of `hosts` once, in a random order, behind `first` when it is one of them. */
 function inOrder(hosts: readonly string[], first: string | undefined): string[] {
-  const ordered = [...hosts];
+  const ordered = [...new Set(hosts)];
   for (let i = ordered.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [ordered[i], ordered[j]] = [ordered[j]!, ordered[i]!];
