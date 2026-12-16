@@ -20,7 +20,7 @@ export const PROJECT_HEADER = "X-Tinfoil-Project";
 export const REPO_HEADER = "X-Tinfoil-Repo";
 /** The path of the replica attestation endpoint, under the gateway's URL. */
 export const REPLICA_ATTESTATION_PATH = "replica-attestation";
-/** How many requests a transport remembers the replica of, each by its {@link memoryKey}. */
+/** How many {@link memoryKey}s a transport remembers a replica for; the requests that share a key share its replica. */
 export const MAX_REMEMBERED = 1024;
 /** How many replicas a transport keeps verification state for, whichever requests they are remembered for. */
 export const MAX_REPLICAS = 256;
