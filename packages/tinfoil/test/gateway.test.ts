@@ -845,8 +845,8 @@ describe("GatewayTransport", () => {
     expect(catalogReads).toBe(1);
   });
 
-  it("verifies a catalog's replicas in its order until one passes, and seals only to that one", async () => {
-    const order = HOSTS;
+  it("verifies a catalog's replicas until one passes, and seals only to that one", async () => {
+    const passing = HOSTS[2]!;
     const verified: string[] = [];
     const reported: [string, boolean][] = [];
     const g = gateway();
@@ -857,33 +857,35 @@ describe("GatewayTransport", () => {
       documentFetch: async (input) => {
         const host = enclaveOf(input);
         verified.push(host);
-        return host === order[2] ? new Response(host) : new Response("no", { status: 503 });
+        return host === passing ? new Response(host) : new Response("no", { status: 503 });
       },
     });
     const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY, headers: { "content-type": "application/json", authorization: "Bearer test-api-key" } });
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ path: "/v1/chat/completions", host: order[2], sealed: true });
-    expect([...new Set(verified)]).toEqual(order);
-    expect(g.seen).toEqual([{ seal: order[2], enclave: `https://${order[2]}`, model: MODEL, hints: SPEC_HINTS }]);
-    // Every replica tried keeps its own last attempt: the two that failed their fetch, and the one sealed to.
+    expect(await res.json()).toMatchObject({ path: "/v1/chat/completions", host: passing, sealed: true });
+    // The hosts are tried in an order of the request's own, which ends at the one that passes.
+    const tried = [...new Set(verified)];
+    expect(tried[tried.length - 1]).toBe(passing);
+    expect(g.seen).toEqual([{ seal: passing, enclave: `https://${passing}`, model: MODEL, hints: SPEC_HINTS }]);
+    // Every replica tried keeps its own last attempt: those that failed their fetch, and the one sealed to.
     const attempts = t.replicas();
-    expect(attempts.map((r) => r.host)).toEqual([...order].sort());
-    const passed = attempts.find((r) => r.host === order[2])!;
-    expect(passed).toMatchObject({ host: order[2], models: [MODEL], reference: "tinfoilsh/test", pinnedModel: MODEL });
-    expect(passed.lastAttempt.report!.verifiedFacts!.hpkePublicKey).toBe(keyOf(order[2]!));
+    expect(attempts.map((r) => r.host)).toEqual([...tried].sort());
+    const passed = attempts.find((r) => r.host === passing)!;
+    expect(passed).toMatchObject({ host: passing, models: [MODEL], reference: "tinfoilsh/test", pinnedModel: MODEL });
+    expect(passed.lastAttempt.report!.verifiedFacts!.hpkePublicKey).toBe(keyOf(passing));
     expect(passed.current?.toJSON()).toEqual(passed.lastAttempt.report!.toJSON());
-    for (const failed of attempts.filter((r) => r.host !== order[2])) {
+    for (const failed of attempts.filter((r) => r.host !== passing)) {
       expect(failed.lastAttempt.report).toBeUndefined();
       expect(failed.lastAttempt.error).toBeInstanceOf(NetworkError);
       expect(failed.current).toBeUndefined();
       expect(failed.models).toEqual([]);
     }
     // Each attempt is reported with its replica's host: a failed fetch and its retry for each failing replica, then the pass.
-    expect(reported).toEqual([...order.slice(0, 2).flatMap((h) => [[h, false], [h, false]]), [order[2], true]]);
+    expect(reported).toEqual([...tried.slice(0, -1).flatMap((h) => [[h, false], [h, false]]), [passing, true]]);
     // The request's next turn goes to the replica that passed, which is remembered for it, before the hosts that failed.
     const fetched = verified.length;
     const turn = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY.replace("]}", ',{"role":"assistant","content":"hi"}]}'), headers: { "content-type": "application/json" } });
-    expect([turn.status, g.seen[g.seen.length - 1]!.seal, verified.length]).toEqual([200, order[2], fetched]);
+    expect([turn.status, g.seen[g.seen.length - 1]!.seal, verified.length]).toEqual([200, passing, fetched]);
   });
 
   it("seals to the replica's own key, so a body sealed under another replica's key is rejected by the peer", async () => {
@@ -895,15 +897,16 @@ describe("GatewayTransport", () => {
   });
 
   it("follows a reroute to a verified replica, remembers it for the request's model and hints, and gives up after the limit", async () => {
-    const order = HOSTS;
+    // The gateway moves the first sealed request, from whichever host it went to, to another.
     let reroutes = 0;
-    const g = gateway((seal) => (seal === order[0] && reroutes++ < 1 ? order[1] : undefined));
+    const g = gateway((seal) => (reroutes++ < 1 ? HOSTS.find((h) => h !== seal) : undefined));
     const t = transport({ policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())), gatewayFetch: g.fetch });
     const send = () => t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: SPEC_BODY, headers: { "content-type": "application/json", authorization: "Bearer test-api-key" } });
     expect((await send()).status).toBe(200);
-    expect(g.seen.map((s) => s.seal)).toEqual([order[0], order[1]]);
+    const [from, to] = g.seen.map((s) => s.seal);
+    expect([g.seen.length, HOSTS.includes(from!), to]).toEqual([2, true, HOSTS.find((h) => h !== from)]);
     expect((await send()).status).toBe(200);
-    expect(g.seen.map((s) => s.seal)).toEqual([order[0], order[1], order[1]]);
+    expect(g.seen.map((s) => s.seal)).toEqual([from, to, to]);
 
     const bouncing = gateway((seal) => HOSTS.find((h) => h !== seal));
     const forever = transport({ policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())), gatewayFetch: bouncing.fetch });
@@ -915,35 +918,41 @@ describe("GatewayTransport", () => {
     expect(res.status).toBe(412);
   });
 
-  it("answers a request that it remembers no replica for from the catalog's hosts in their order, whatever the credential", async () => {
-    const documents: string[] = [];
-    const g = gateway((seal) => (seal === "a.example" && moved ? "c.example" : undefined));
-    let moved = false;
+  it("spreads the requests that it remembers no replica for over the catalog's hosts, and keeps each on its own afterwards", async () => {
+    const CONVERSATIONS = 32;
+    /** How many sealed requests the gateway still moves to another host. */
+    let moves = 0;
+    const g = gateway((seal) => (moves-- > 0 ? HOSTS.find((h) => h !== seal) : undefined));
     const t = transport({
       policy: await GatewayPolicy.create(PINS, undefined, fixed(perHost())),
       gatewayFetch: g.fetch,
       documentFetch: async (input) => {
-        // A request for a replica is no attestation fetch: with a catalog the gateway is never asked for one.
+        // With a catalog the gateway is never asked for a replica: every fetch is a relayed attestation.
         expect(new URL(String(input)).pathname).toBe("/.well-known/tinfoil-attestation");
-        documents.push(enclaveOf(input));
         return new Response(enclaveOf(input));
       },
     });
-    const chat = async (content: string, authorization?: string): Promise<string> => {
-      const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: `{"model":"${MODEL}","messages":[{"role":"user","content":"${content}"}]}`, headers: { "content-type": "application/json", ...(authorization === undefined ? {} : { authorization }) } });
+    /** Sends a turn of the conversation that starts with `content`, and returns the host that it was last sealed to. */
+    const chat = async (content: string, authorization?: string, later = ""): Promise<string> => {
+      const res = await t.fetch("https://gateway.example/v1/chat/completions", { method: "POST", body: `{"model":"${MODEL}","messages":[{"role":"user","content":"${content}"}${later}]}`, headers: { "content-type": "application/json", ...(authorization === undefined ? {} : { authorization }) } });
       expect(res.status).toBe(200);
       return g.seen[g.seen.length - 1]!.seal;
     };
-    // Every request without a remembered replica takes the entry's first host.
-    for (const [content, authorization] of [["one", "Bearer one"], ["two", "Bearer two"], ["three", undefined]] as const) expect(await chat(content, authorization)).toBe("a.example");
-    expect(documents).toEqual(["a.example"]);
-    // A request that the gateway moves stays on the replica that it was moved to, and the others stay where they were.
-    moved = true;
-    expect(await chat("one", "Bearer one")).toBe("c.example");
-    moved = false;
-    expect(await chat("one", "Bearer other")).toBe("c.example");
-    expect(await chat("two")).toBe("a.example");
-    expect(documents).toEqual(["a.example", "c.example"]);
+    // New conversations don't all go to the entry's first host.
+    const first = new Map<string, string>();
+    for (let i = 0; i < CONVERSATIONS; i++) first.set(`conversation ${i}`, await chat(`conversation ${i}`, "Bearer one"));
+    expect(new Set(first.values()).size).toBeGreaterThan(1);
+    for (const host of first.values()) expect(HOSTS).toContain(host);
+    // Each conversation's later turns stay on its host, whatever the credential.
+    for (const [content, host] of first) {
+      expect(await chat(content, "Bearer two", ',{"role":"assistant","content":"hi"}'), content).toBe(host);
+      expect(await chat(content, undefined, ',{"role":"assistant","content":"hi"},{"role":"user","content":"more"}'), content).toBe(host);
+    }
+    // A conversation that the gateway moves stays on the host that it was moved to.
+    moves = 1;
+    const moved = await chat("conversation 0", "Bearer one");
+    expect(moved).not.toBe(first.get("conversation 0"));
+    for (let turn = 0; turn < 4; turn++) expect(await chat("conversation 0")).toBe(moved);
   });
 
   it("keeps a bounded number of replicas with a catalog too, and verifies again one that it gave up", async () => {

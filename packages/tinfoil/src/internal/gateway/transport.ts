@@ -7,7 +7,7 @@
  * model and cache hints, which keeps a conversation on the same replica
  * across requests. For a request that it remembers none for, the gateway
  * picks the replica, and answers with the replica's attestation; with a
- * caller's catalog the transport takes the first of the hosts that it lists.
+ * caller's catalog the transport takes one of the hosts that it lists.
  * A gateway that routes a request elsewhere answers 412 naming the replica
  * it chose, which the request follows after verifying it and remembers in
  * place of the other. A request for the model list is the one request that
@@ -45,7 +45,7 @@ export interface GatewayTransportConfig {
   readonly baseURL: string;
   /**
    * Read on every request: a request that the transport remembers no replica
-   * for takes the first of the hosts that it lists for the model. With
+   * for takes one of the hosts that it lists for the model. With
    * undefined the gateway picks: the transport asks it for a replica.
    */
   readonly catalog?: () => Catalog;
@@ -260,9 +260,10 @@ export class GatewayTransport {
    * remembered for the request while it verifies, and otherwise the one
    * that the gateway picks, or the error answer that it gives instead, which
    * is not remembered. With a catalog it is the first that verifies of the
-   * model's hosts, in the catalog's order behind the remembered one, and the
-   * gateway is asked nothing. A request that names no model is a
-   * {@link ConfigurationError} before anything is read or asked.
+   * model's hosts, in a random order behind the remembered one, which
+   * spreads requests over them, and the gateway is asked nothing. A request
+   * that names no model is a {@link ConfigurationError} before anything is
+   * read or asked.
    */
   async #candidate(caller: Caller, signal: AbortSignal | undefined): Promise<Candidate | Response> {
     if (caller.model.trim() === "") throw new ConfigurationError("request names no model");
@@ -272,7 +273,7 @@ export class GatewayTransport {
     if (catalog !== undefined) {
       const { hosts, replica } = this.#config.policy.resolve(caller.model, catalog());
       let failure: unknown;
-      for (const host of new Set(remembered !== undefined && hosts.includes(remembered.host) ? [remembered.host, ...hosts] : hosts)) {
+      for (const host of inOrder(hosts, remembered?.host)) {
         try {
           const rt = await this.#verified({ ...replica, host }, signal);
           this.#remember(key, { ...replica, host });
@@ -446,6 +447,18 @@ export function listsModels(request: RequestShape): boolean {
  */
 export function replicaChain(keyed: Fetch, host: string, baseURL: string): Fetch {
   return withReplay(withEnclaveURL(keyed, host, baseURL), isKeyRejection);
+}
+
+/** `hosts` in a random order, behind `first` when it is one of them. */
+function inOrder(hosts: readonly string[], first: string | undefined): string[] {
+  const ordered = [...hosts];
+  for (let i = ordered.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [ordered[i], ordered[j]] = [ordered[j]!, ordered[i]!];
+  }
+  const index = first === undefined ? -1 : ordered.indexOf(first);
+  if (index > 0) [ordered[0], ordered[index]] = [ordered[index]!, ordered[0]!];
+  return ordered;
 }
 
 /** `err` as a categorized error with `message`, in the category it already has, or configuration when it has none. */
