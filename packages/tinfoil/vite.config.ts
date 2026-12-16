@@ -8,6 +8,7 @@ export default defineConfig({
     // The browser lanes run their own configs; both their patterns match the include.
     exclude: ["test/*.browser.test.ts", "test/*.browser.integration.test.ts"],
     testTimeout: 30_000,
+    setupFiles: ["test/helpers/no-ambient-proxy.ts"],
   },
   resolve: {
     alias: {
