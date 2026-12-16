@@ -12,6 +12,7 @@ import { createGatewayHTTPClient, DEFAULT_GATEWAY_URL, fetchCatalog, GatewayHTTP
 import { InternalServerError, NotFoundError } from "../src/openai.js";
 import { OpenAIClient } from "../src/openai-client.js";
 import type { Catalog, Fetch, GatewayOptions } from "../src/options.js";
+import { SDK_VERSION } from "../src/version.js";
 import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, SEV_SNP_REPORT_V1_FORMAT, UsageError, VerificationError, Verifier } from "../../verifier/src/index.js";
 import { FORMAT_V2, FORMAT_V3 } from "../../verifier/src/document/collateral/collateral.js";
 import { buildDocument } from "../../verifier/test/helpers/builder.js";
@@ -51,6 +52,8 @@ function pickReplica(seen: Seen): Reply {
 /** The model list that the local gateway answers with. */
 const MODEL_LIST = { object: "list", data: Object.keys(CATALOG).map((id) => ({ id, object: "model", created: 0, owned_by: "tinfoil" })) };
 
+/** The SDK's name and version, as every request to the gateway carries them. */
+const SDK_IDENTITY = { "tinfoil-sdk": "tinfoil-js", "tinfoil-sdk-version": SDK_VERSION };
 /** The requests for a replica among `calls`. */
 const picksIn = (calls: readonly string[]): string[] => calls.filter((call) => call.includes("/replica-attestation?"));
 /** The attestation fetches that the gateway relayed among `calls`. */
@@ -221,10 +224,11 @@ describe("GatewayHTTPClient", () => {
     // The hints: the partition, the prompt_cache_key and the first user message, and the size of the body as the caller gave it.
     const hints = String(last.headers["x-tinfoil-cache-hints"]);
     expect(hints).toMatch(new RegExp(`^v=1; p=[0-9a-f]{32}; k=[0-9a-f]{32}; u=[0-9a-f]{32}; c=[0-9a-f]{32}; n=${body.length}$`));
+    expect(last.headers).toMatchObject(SDK_IDENTITY);
     // The gateway was asked with the model, the credential and the hints of the request, and the SDK's identity.
     const asked = gateway.seen[gateway.seen.length - 2]!;
     expect(asked.path).toMatch(/^\/replica-attestation\?/);
-    expect(asked.headers).toMatchObject({ "x-tinfoil-model": "test-model", authorization: "Bearer k", "x-tinfoil-cache-hints": hints, "tinfoil-sdk": "tinfoil-js" });
+    expect(asked.headers).toMatchObject({ "x-tinfoil-model": "test-model", authorization: "Bearer k", "x-tinfoil-cache-hints": hints, ...SDK_IDENTITY });
     // No header of either request holds the secret or a value that the body carries for it.
     for (const sent of [last, asked]) {
       for (const kept of ["resolved-secret", ...Object.values(scope)]) expect(JSON.stringify(sent.headers)).not.toContain(kept);
@@ -495,12 +499,13 @@ describe("GatewayHTTPClient asked for the model list", () => {
     const s = seams();
     const net = network();
     const client = await createGatewayHTTPClient({ url: GATEWAY_URL, fetch: net.fetch }, { ...s, ehbp: undefined, verifier: verifier(gateway.publicKeyHex) });
-    const res = await client.fetch(`${API_URL}models`, { headers: { authorization: "Bearer k" } });
+    const res = await client.fetch(`${API_URL}models`, { headers: { authorization: "Bearer k", "tinfoil-sdk": "a caller's own" } });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(MODEL_LIST);
     expect(net.sent.map((request) => [request.method, request.url, request.headers.get("authorization")])).toEqual([["GET", `${API_URL}models`, "Bearer k"]]);
     for (const header of ["x-tinfoil-seal", "x-tinfoil-model", "x-tinfoil-cache-hints", "x-tinfoil-enclave-url"]) expect(net.sent[0]!.headers.has(header), header).toBe(false);
-    expect(gateway.seen[gateway.seen.length - 1]).toMatchObject({ path: "/v1/models", sealed: false });
+    // The request names the SDK and its version, as every request to the gateway does, whatever the caller set.
+    expect(gateway.seen[gateway.seen.length - 1]).toMatchObject({ path: "/v1/models", sealed: false, headers: SDK_IDENTITY });
     // An OpenAI client lists the gateway's models through the same request, under its API path.
     const ai = new OpenAIClient(client, { apiKey: "k" });
     const listed: string[] = [];
@@ -656,6 +661,7 @@ describe("OpenAIClient<GatewayHTTPClient>", () => {
     expect(last.path).toBe("/v1/chat/completions");
     expect(last.headers.authorization).toBe("Bearer k");
     expect(JSON.parse(new TextDecoder().decode(last.body))).toMatchObject(await sentFor("option-secret"));
+    expect(last.headers).toMatchObject(SDK_IDENTITY);
     expect(() => new OpenAIClient(Symbol("x") as never)).toThrow(ConfigurationError);
     expectWithOptionsRefusesTransportOptions(ai);
     // The API path joins under the gateway's URL, as under an EHBP proxy.

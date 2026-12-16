@@ -1345,7 +1345,10 @@ describe("GatewayTransport", () => {
         refuse: (_seal: string): Response | undefined => undefined,
         /** What the gateway answers a request for a replica with, instead of a replica. */
         decline: (): Response | undefined => undefined,
+        /** The SDK name and version that each request to the gateway carried, of any kind. */
+        identities: [] as (string | null)[][],
       };
+      const identify = (headers: Headers): void => void state.identities.push([headers.get("tinfoil-sdk"), headers.get("tinfoil-sdk-version")]);
       const tagged = {
         checkPinVerifiability: () => {},
         verifyV3At: async (doc: Uint8Array, nonce: Uint8Array, pin: Pin) => {
@@ -1376,6 +1379,7 @@ describe("GatewayTransport", () => {
           fetch: async (input, init) => {
             const request = new Request(input, init);
             state.urls.push(request.url);
+            identify(request.headers);
             if (request.method === "GET" && new URL(request.url).pathname.endsWith("/models")) {
               state.listed.push(request);
               return new Response(MODEL_LIST, { headers: { "content-type": "application/json", "x-request-id": "from-the-gateway" } });
@@ -1386,6 +1390,7 @@ describe("GatewayTransport", () => {
         documentFetch: async (input, init) => {
           const url = new URL(String(input));
           state.urls.push(url.href);
+          identify(new Headers(init?.headers));
           if (url.pathname !== "/replica-attestation") {
             state.relayed.push(enclaveOf(input));
             return new Response(enclaveOf(input));
@@ -1518,6 +1523,17 @@ describe("GatewayTransport", () => {
       expect(p.urls.length).toBeGreaterThan(0);
       expect([...new Set(p.urls.map((url) => new URL(url).origin))]).toEqual(["https://gateway.example"]);
       expect(p.t.replicas()).toMatchObject([{ host: FIRST, reference: "tinfoilsh/test", pinnedModel: MODEL, models: [MODEL] }]);
+    });
+
+    it("names the SDK and its version on every request to the gateway, whatever the caller set", async () => {
+      const p = await picking([FIRST]);
+      p.reroute = (seal) => (seal === FIRST ? SECOND : undefined);
+      const callers = { "tinfoil-sdk": "a caller's own", "tinfoil-sdk-version": "0" };
+      await p.t.fetch("https://gateway.example/v1/models", { headers: callers });
+      await p.t.fetch("https://gateway.example/v1/files", { headers: { ...callers, [MODEL_HEADER]: MODEL } });
+      // The model list, the request for a replica, the sealed request, the relayed attestation of the replica that it was moved to, and the sealed request again.
+      expect(p.urls.map((url) => new URL(url).pathname)).toEqual(["/v1/models", "/replica-attestation", "/v1/files", "/.well-known/tinfoil-attestation", "/v1/files"]);
+      expect(p.identities).toEqual(Array(5).fill(["tinfoil-js", SDK_VERSION]));
     });
 
     it("remembers a replica for the hints that the client derives, across the turns of a conversation", async () => {

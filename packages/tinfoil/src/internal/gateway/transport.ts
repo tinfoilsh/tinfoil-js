@@ -11,15 +11,18 @@
  * A gateway that routes a request elsewhere answers 412 naming the replica
  * it chose, which the request follows after verifying it and remembers in
  * place of the other. A request for the model list is the one request that
- * involves no replica: the gateway answers it.
+ * involves no replica: the gateway answers it. Every request to the gateway
+ * names the SDK and its version.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
 import { randomNonce, type VerificationReport } from "@tinfoilsh/verifier";
 import { AttestationError, ConfigurationError, messageOf, NetworkError, type TinfoilError } from "../../errors.js";
 import type { Catalog, Fetch, OnVerificationAttempt, ReplicaVerification, VerificationCheck } from "../../options.js";
+import { SDK_NAME, SDK_VERSION } from "../../version.js";
 import { closedError } from "../dispose.js";
 import { Enclave, type EnclaveConfig } from "../enclave.js";
+import { SDK_NAME_HEADER, SDK_VERSION_HEADER } from "../fetch.js";
 import { checkEHBP, ehbpMode, unsealedFetch, type EHBPOptions } from "../transport/ehbp.js";
 import { withEnclaveURL } from "../transport/header.js";
 import { withReplay } from "../transport/replay.js";
@@ -212,7 +215,9 @@ export class GatewayTransport {
     // refuses a request before the catalog is read or a replica verified.
     checkEHBP(shape);
     if (this.#closed) throw closedError();
-    if (listsModels(shape)) return unsealedFetch(this.#config.ehbp ?? {}, input, init);
+    shape.headers.set(SDK_NAME_HEADER, SDK_NAME);
+    shape.headers.set(SDK_VERSION_HEADER, SDK_VERSION);
+    if (listsModels(shape)) return unsealedFetch(this.#config.ehbp ?? {}, input, { ...init, headers: shape.headers });
     const request = input instanceof Request ? input : undefined;
     // A Request carries a signal of its own; the init's takes precedence, as fetch has it.
     const signal = init?.signal ?? request?.signal;
