@@ -540,6 +540,44 @@ describe("GatewayHTTPClient asked for the model list", () => {
   });
 });
 
+/** A local gateway that moves sealed requests, with a client over it and what the two exchanged. */
+interface MovingGateway {
+  readonly server: EhbpServer;
+  readonly client: GatewayHTTPClient;
+  /** The URL of each request for a replica and of each relayed attestation fetch. */
+  readonly calls: string[];
+  /** The replica that each sealed request named, and the request's `Expect` header. */
+  readonly sealed: { readonly seal: string; readonly expect: string | undefined }[];
+}
+
+/**
+ * Runs `run` over a local gateway that picks a replica as `pickReplica` does,
+ * and answers a sealed request from its headers alone, as a gateway does on a
+ * seal mismatch, with a 412 that names the replica that `move` returns for
+ * the replica that the request named.
+ */
+async function withMovingGateway(move: (seal: string, sealed: number) => string | undefined, run: (g: MovingGateway) => Promise<void>): Promise<void> {
+  const sealed: { seal: string; expect: string | undefined }[] = [];
+  const server = await startEhbpServer(
+    (seen) => (seen.path.startsWith("/replica-attestation?") ? pickReplica(seen) : { headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([1]) }),
+    undefined,
+    (headers) => {
+      const seal = headers["x-tinfoil-seal"];
+      if (typeof seal !== "string") return undefined;
+      sealed.push({ seal, expect: headers.expect });
+      const to = move(seal, sealed.length);
+      return to === undefined ? undefined : { status: 412, headers: { "x-tinfoil-seal": to } };
+    },
+  );
+  try {
+    const calls: string[] = [];
+    const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { documentFetch: toLocal(calls, server), sleep: async () => {}, ehbp: { fetch: toLocal(undefined, server) }, verifier: verifier(server.publicKeyHex) });
+    await run({ server, client, calls, sealed });
+  } finally {
+    await server.close();
+  }
+}
+
 describe("a seal redirect that arrives while the body is still being sent", () => {
   const PIECES = 10;
   const PIECE_BYTES = 16 << 10;
@@ -573,58 +611,30 @@ describe("a seal redirect that arrives while the body is still being sent", () =
   // A gateway answers a seal mismatch from the request's headers and gives the connection up, so the 412 reaches
   // the client while it still sends the body.
   it("is followed as one that arrives after the body: the body is given up, and sent whole to the replica that the gateway named", async () => {
-    const sealedTo: string[] = [];
-    const expectations: (string | undefined)[] = [];
-    const early = await startEhbpServer(
-      (seen) => (seen.path.startsWith("/replica-attestation?") ? pickReplica(seen) : { headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([1]) }),
-      undefined,
-      (headers) => {
-        const seal = headers["x-tinfoil-seal"];
-        if (typeof seal !== "string") return undefined;
-        sealedTo.push(seal);
-        expectations.push(headers.expect);
-        return sealedTo.length === 1 ? { status: 412, headers: { "x-tinfoil-seal": "replica-b.example" } } : undefined;
-      },
-    );
-    try {
-      const calls: string[] = [];
-      const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { documentFetch: toLocal(calls, early), sleep: async () => {}, ehbp: { fetch: toLocal(undefined, early) }, verifier: verifier(early.publicKeyHex) });
+    // The gateway moves the first sealed request.
+    await withMovingGateway((_seal, sealed) => (sealed === 1 ? "replica-b.example" : undefined), async ({ server, client, calls, sealed }) => {
       const body = new SlowBlob();
       const res = await client.fetch(`${API_URL}audio/transcriptions`, { method: "POST", body, headers: { "content-type": "application/octet-stream", "x-tinfoil-model": "test-model" } });
       expect(res.status).toBe(200);
-      expect(sealedTo).toEqual(["replica-a.example", "replica-b.example"]);
+      expect(sealed.map((request) => request.seal)).toEqual(["replica-a.example", "replica-b.example"]);
       // The replica that the gateway named was verified through the relay, and receives the whole body.
       expect(relayedIn(calls).map((call) => new URL(call).searchParams.get("enclave"))).toEqual(["replica-b.example"]);
-      const received = early.seen[early.seen.length - 1]!;
+      const received = server.seen[server.seen.length - 1]!;
       expect([received.sealed, received.body.length]).toEqual([true, PIECES * PIECE_BYTES]);
       // The first body is given up when the redirect arrives, not sent to its end.
       expect(body.readings).toHaveLength(2);
       expect(body.handedBeforeTheSecondReading).toBeLessThan(PIECES);
       // The client asks for no leave to send a body.
-      expect(expectations).toEqual([undefined, undefined]);
-    } finally {
-      await early.close();
-    }
+      expect(sealed.map((request) => request.expect)).toEqual([undefined, undefined]);
+    });
   });
 });
 
 describe("a seal redirect of a conversation", () => {
   it("replaces the replica that the client remembers for it, which its later turns are sealed to", async () => {
     let moving = true;
-    const sealedTo: string[] = [];
-    const moved = await startEhbpServer(
-      (seen) => (seen.path.startsWith("/replica-attestation?") ? pickReplica(seen) : { headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([1]) }),
-      undefined,
-      (headers) => {
-        const seal = headers["x-tinfoil-seal"];
-        if (typeof seal !== "string") return undefined;
-        sealedTo.push(seal);
-        return moving && seal === "replica-a.example" ? { status: 412, headers: { "x-tinfoil-seal": "replica-b.example" } } : undefined;
-      },
-    );
-    try {
-      const calls: string[] = [];
-      const client = await createGatewayHTTPClient({ modelPins: PINS, url: GATEWAY_URL }, { documentFetch: toLocal(calls, moved), sleep: async () => {}, ehbp: { fetch: toLocal(undefined, moved) }, verifier: verifier(moved.publicKeyHex) });
+    await withMovingGateway((seal) => (moving && seal === "replica-a.example" ? "replica-b.example" : undefined), async ({ client, calls, sealed }) => {
+      const sealedTo = (): string[] => sealed.map((request) => request.seal);
       const turn = async (messages: string): Promise<void> => {
         const res = await client.fetch(`${API_URL}chat/completions`, { method: "POST", body: `{"model":"test-model","messages":[${messages}]}`, headers: { "content-type": "application/json" } });
         expect(res.status).toBe(200);
@@ -632,20 +642,18 @@ describe("a seal redirect of a conversation", () => {
       const first = '{"role":"user","content":"hi"}';
       await turn(first);
       // The gateway picked one replica and moved the request to another, which was verified through the relay.
-      expect(sealedTo).toEqual(["replica-a.example", "replica-b.example"]);
+      expect(sealedTo()).toEqual(["replica-a.example", "replica-b.example"]);
       expect(relayedIn(calls).map((call) => new URL(call).searchParams.get("enclave"))).toEqual(["replica-b.example"]);
       // The conversation's later turns go to the replica that it was moved to, with no request for a replica.
       moving = false;
       await turn(`${first},{"role":"assistant","content":"hello"},{"role":"user","content":"and then?"}`);
-      expect(sealedTo).toEqual(["replica-a.example", "replica-b.example", "replica-b.example"]);
+      expect(sealedTo()).toEqual(["replica-a.example", "replica-b.example", "replica-b.example"]);
       expect(picksIn(calls)).toHaveLength(1);
       // Another conversation asks the gateway, and is sealed to the replica that it picks.
       await turn('{"role":"user","content":"bye"}');
-      expect(sealedTo[sealedTo.length - 1]).toBe("replica-a.example");
+      expect(sealedTo()[sealed.length - 1]).toBe("replica-a.example");
       expect(picksIn(calls)).toHaveLength(2);
-    } finally {
-      await moved.close();
-    }
+    });
   });
 });
 
