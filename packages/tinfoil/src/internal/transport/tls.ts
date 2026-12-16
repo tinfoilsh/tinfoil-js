@@ -83,6 +83,8 @@ async function nodePinnedFetch(key: string, options: TLSOptions): Promise<BoundF
   // The version and the groups are stated too, so that the process-wide defaults don't apply to them.
   const agent = new https.Agent({
     keepAlive: true,
+    // Use Node's env proxy (NODE_USE_ENV_PROXY); it only tunnels, so the pin still runs against the enclave.
+    proxyEnv: https.default.globalAgent.options.proxyEnv,
     ca,
     checkServerIdentity,
     rejectUnauthorized: true,
