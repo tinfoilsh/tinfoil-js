@@ -22,6 +22,7 @@ import { startEhbpServer, type EhbpServer } from "./helpers/ehbp-server.js";
 import { recordingFetch } from "./helpers/network.js";
 import { paced, startTlsServer, TEST_CERT, TEST_PIN, type Seen, type TlsServer } from "./helpers/tls-server.js";
 import { lastFacts, verifiedReport } from "./helpers/report.js";
+import { sentFor } from "./helpers/cache-scope.js";
 
 const MODEL = "test-model";
 const ROUTER_REPO = "tinfoilsh/confidential-model-router";
@@ -221,7 +222,7 @@ describe("the provider over the discovered router", () => {
     expect(seen.headers["authorization"]).toBe("Bearer secret-key");
     expect(seen.headers["x-app"]).toBe("demo");
     expect(body.model).toBe(MODEL);
-    expect(body.user_cache_secret).toBe("resolved-secret");
+    expect(body).toMatchObject(await sentFor("resolved-secret"));
   });
 
   it("streams chunks as the server produces them, before the stream ends", async () => {
@@ -300,8 +301,9 @@ describe("the provider over one enclave", () => {
     expect(seen.sealed).toBe(true);
     expect(seen.headers["authorization"]).toBe("Bearer short-lived");
     expect(seen.headers["x-tinfoil-enclave-url"]).toBe("https://enclave.example");
-    // An enclave client never adds a cache secret.
-    expect(JSON.parse(new TextDecoder().decode(seen.body))).not.toHaveProperty("user_cache_secret");
+    // An enclave client never adds a cache scope.
+    const sent = JSON.parse(new TextDecoder().decode(seen.body)) as Record<string, unknown>;
+    expect([sent.user_cache_secret, sent.cache_salt]).toEqual([undefined, undefined]);
   });
 });
 
@@ -326,9 +328,11 @@ describe("the provider's fetch option", () => {
     expect(sealed.headers.get("authorization")).toBe("Bearer secret-key");
     expect(sealed.body).not.toContain("Say pong");
     expect(sealed.body).not.toContain("resolved-secret");
-    // The server opened what the network carried: the prompt and the secret spliced in before sealing.
+    // The server opened what the network carried: the prompt and the cache scope spliced in before sealing.
     const seen = ehbp.seen[ehbp.seen.length - 1]!;
     expect(seen.sealed).toBe(true);
-    expect(JSON.parse(new TextDecoder().decode(seen.body))).toHaveProperty("user_cache_secret", "resolved-secret");
+    const scope = await sentFor("resolved-secret");
+    expect(JSON.parse(new TextDecoder().decode(seen.body))).toMatchObject(scope);
+    for (const value of Object.values(scope)) expect(sealed.body).not.toContain(value);
   });
 });

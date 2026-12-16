@@ -28,6 +28,7 @@ import { createWebSocket, pinnedWebSocketOptions } from "../src/websocket.js";
 import { createEhbpPeer, fetchOf, paced, type EhbpPeer, type Reply } from "./helpers/ehbp-peer.js";
 import { recordingFetch } from "./helpers/network.js";
 import { openAIOver } from "./helpers/openai.js";
+import { sentFor } from "./helpers/cache-scope.js";
 import { lastFacts, verifiedReport } from "./helpers/report.js";
 
 const ENCLAVE = "enclave.example";
@@ -299,7 +300,7 @@ describe("OpenAI clients in a browser", () => {
     expect(last.sealed).toBe(true);
   });
 
-  it("creates the recommended client over the discovered router with the cache secret spliced in", async () => {
+  it("creates the recommended client over the discovered router with the cache scope spliced in", async () => {
     const ai = await createTinfoilClient({ bearerToken: "jwt" }, { ...seams(), verifier: verifier(peer.publicKeyHex) }, {});
     expect(ai).toBeInstanceOf(OpenAIClient);
     expect(ai.httpClient).toBeInstanceOf(RouterHTTPClient);
@@ -308,7 +309,7 @@ describe("OpenAI clients in a browser", () => {
     const reply = await ai.chat.completions.create({ model: "test", messages: [{ role: "user", content: "hi" }] });
     expect(reply.choices[0]!.message.content).toBe("sealed");
     const body = JSON.parse(new TextDecoder().decode(peer.seen[peer.seen.length - 1]!.body));
-    expect(body.user_cache_secret).toBe(resolveUserCacheSecret(undefined));
+    expect(body).toMatchObject(await sentFor(resolveUserCacheSecret(undefined)));
     expect(body.model).toBe("test");
   });
 });

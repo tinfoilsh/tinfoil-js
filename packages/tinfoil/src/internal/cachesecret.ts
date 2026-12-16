@@ -1,12 +1,11 @@
 /**
- * The per-user prompt-cache secret: the router derives a request's
- * prefix-cache namespace from it, so requests carrying the same secret share
- * cached prompt prefixes and requests carrying different secrets cannot
- * observe each other's cache timing.
+ * The prompt-cache secret: requests under the same secret share cached
+ * prompt prefixes, and requests under different secrets cannot observe each
+ * other's cache timing.
  *
- * The router and gateway clients resolve it in this order; a client for an
- * explicit enclave adds nothing and forwards request bodies as they are,
- * since only Tinfoil's router reads the field:
+ * The router and gateway clients resolve a request's root secret in this
+ * order; a client for an explicit enclave adds nothing and forwards request
+ * bodies as they are:
  *
  *  1. a non-empty `user_cache_secret` string in the request body,
  *  2. the client's `userCacheSecret` option,
@@ -18,17 +17,24 @@
  * wants a secret that is stable across processes or machines passes
  * `userCacheSecret` itself.
  *
- * The field is spliced into the body's text, so every other byte that the
- * caller wrote reaches the enclave unchanged. Injection happens below the
- * origin guard and above the sealing transport, so the secret is only ever
- * visible to the verified enclave.
+ * The root secret never leaves the client. The body carries two values that
+ * are derived from it and from nothing else, a secret and a salt, which are
+ * spliced into the body's text, so every other byte that the caller wrote
+ * reaches the enclave unchanged. Injection happens below the origin guard
+ * and above the sealing transport, so both values are only ever visible to
+ * the verified enclave.
  */
 import type { Fetch } from "../options.js";
 import { readAll } from "./body.js";
 import { shapeOf, type RequestShape } from "./transport/transport.js";
 
-/** The request-body field. A non-empty string scopes the prompt cache to that secret. */
+/** The request-body fields of a cache scope: the secret and the salt that are derived from the root secret. */
 export const USER_CACHE_SECRET_FIELD = "user_cache_secret";
+export const CACHE_SALT_FIELD = "cache_salt";
+const CACHE_SECRET_INFO = "tinfoil/client-cache-secret/v1";
+const CACHE_SALT_INFO = "tinfoil/client-cache-salt/v2";
+/** The size of a value derived from a root secret. */
+const DERIVED_BITS = 256;
 
 /**
  * The endpoints whose bodies carry the field, matched by path suffix so a
@@ -82,12 +88,12 @@ export function resetProcessUserCacheSecretForTests(): void {
 }
 
 /**
- * `next` with `secret` added to the bodies of the requests that carry it. A
- * non-empty or non-string field already in the body is never overwritten; an
- * empty string is replaced. A body that is not UTF-8 text holding one JSON
- * object, or carries the field more than once, is forwarded untouched. An
- * empty secret returns `next`. An abort of the request's signal while its
- * body is being read stops the read and rejects with the signal's reason.
+ * `next` with the cache scope of `secret` set in the bodies of the requests
+ * that carry one, as {@link scopeCache} sets it. A body that is not UTF-8
+ * text holding one JSON object, or carries either field more than once, is
+ * forwarded untouched. An empty secret returns `next`. An abort of the
+ * request's signal while its body is being read stops the read and rejects
+ * with the signal's reason.
  */
 export function withCacheSecret(next: Fetch, secret: string): Fetch {
   if (secret === "") return next;
@@ -98,7 +104,7 @@ export function withCacheSecret(next: Fetch, secret: string): Fetch {
     const signal = init?.signal === null ? undefined : (init?.signal ?? (input instanceof Request ? input.signal : undefined));
     const body = await readBody(input, init, signal);
     if (body === undefined) return next(input, init);
-    const injected = body.text === undefined ? null : injectUserCacheSecret(body.text, secret);
+    const injected = body.text === undefined ? null : await scopeCache(body.text, secret);
     if (injected === null) {
       // A stream read here is forwarded as the bytes it carried.
       return body.consumed ? next(input, { ...init, body: body.bytes }) : next(input, init);
@@ -107,7 +113,7 @@ export function withCacheSecret(next: Fetch, secret: string): Fetch {
     headers.delete("content-length");
     // The body keeps its kind, so the content type fetch infers from it
     // (text for a string, the blob's own type, none for bytes) is unchanged.
-    return next(input, { ...init, body: body.rebuild(injected), headers });
+    return next(input, { ...init, body: body.rebuild(injected.text), headers });
   };
 }
 
@@ -162,21 +168,62 @@ async function readBody(input: string | URL | Request, init: RequestInit | undef
   return { bytes, text, consumed, rebuild };
 }
 
+/** A body with its cache scope set, and the root secret that the scope is derived from. */
+export interface Scoped {
+  readonly text: string;
+  readonly root: string;
+}
+
 /**
- * Adds the field to a JSON-object body by splicing it into the text, so the
- * caller's bytes, including numbers beyond double precision, are preserved.
- * Returns null, meaning forward the original, for a body that is not one
- * JSON object with nothing but whitespace around it, carries the field more
- * than once, or carries it with a non-empty or non-string value. An existing
- * empty string is replaced.
+ * Sets the cache scope of a JSON-object body with `members`: its
+ * `user_cache_secret` and `cache_salt` members become the values derived
+ * from the body's root secret, which is its own `user_cache_secret` when
+ * that is a non-empty string, and `secret` otherwise. A caller's value for
+ * either member is replaced where it stands, whatever it is, and a member
+ * that the body lacks is added at its end, so the caller's other bytes,
+ * including numbers beyond double precision, are preserved. Returns null,
+ * meaning forward the original, for a body that is not one JSON object with
+ * nothing but whitespace around it, that carries either member more than
+ * once, or that has no root secret.
  */
-export function injectUserCacheSecret(raw: string, secret: string): string | null {
-  const members = objectMembers(raw);
+export async function scopeCache(raw: string, secret: string, members: readonly Member[] | null = objectMembers(raw)): Promise<Scoped | null> {
   if (members === null) return null;
-  const existing = members.filter((m) => m.key === USER_CACHE_SECRET_FIELD);
-  if (existing.length === 0) return appendMember(raw, members, USER_CACHE_SECRET_FIELD, JSON.stringify(secret));
-  if (existing.length !== 1 || raw.slice(existing[0]!.valueStart, existing[0]!.valueEnd) !== '""') return null;
-  return `${raw.slice(0, existing[0]!.valueStart)}${JSON.stringify(secret)}${raw.slice(existing[0]!.valueEnd)}`;
+  if ([USER_CACHE_SECRET_FIELD, CACHE_SALT_FIELD].some((field) => members.filter((m) => m.key === field).length > 1)) return null;
+  const own = members.find((m) => m.key === USER_CACHE_SECRET_FIELD);
+  const given: unknown = own === undefined ? undefined : JSON.parse(raw.slice(own.valueStart, own.valueEnd));
+  const root = typeof given === "string" && given !== "" ? given : secret;
+  if (root === "") return null;
+  const values = new Map([
+    [USER_CACHE_SECRET_FIELD, base64url(await derive(root, CACHE_SECRET_INFO))],
+    [CACHE_SALT_FIELD, base64url(await derive(root, CACHE_SALT_INFO))],
+  ]);
+  let text = raw;
+  // From the last member to the first, so that a replacement moves no range that is still to be used.
+  for (const member of [...members].reverse()) {
+    const value = values.get(member.key);
+    if (value === undefined) continue;
+    text = `${text.slice(0, member.valueStart)}${JSON.stringify(value)}${text.slice(member.valueEnd)}`;
+    values.delete(member.key);
+  }
+  if (values.size > 0) {
+    const end = text.lastIndexOf("}");
+    const added = [...values].map(([key, value]) => `${JSON.stringify(key)}:${JSON.stringify(value)}`);
+    text = `${text.slice(0, end)}${members.length > 0 ? "," : ""}${added.join(",")}${text.slice(end)}`;
+  }
+  return { text, root };
+}
+
+/** `HKDF-SHA256` of the root secret `root`, with no salt, for `info`. */
+export async function derive(root: string, info: string): Promise<Uint8Array<ArrayBuffer>> {
+  const utf8 = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", utf8.encode(root), "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(), info: utf8.encode(info) }, key, DERIVED_BITS));
+}
+
+function base64url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /** A member of a JSON object's text: its key and the range of its value and of the whole member. */

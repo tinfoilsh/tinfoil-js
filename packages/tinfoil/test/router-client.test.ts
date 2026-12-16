@@ -1,7 +1,7 @@
 /**
  * The router clients on local servers with a mocked router endpoint: option
  * checks before any network I/O, both transport modes end to end with the
- * cache secret spliced into the request body, the failure categories when
+ * cache scope spliced into the request body, the failure categories when
  * the route can't be verified, and the recommended client's wiring.
  */
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -23,10 +23,16 @@ import { recordingFetch } from "./helpers/network.js";
 import { startTlsServer, TEST_CERT, TEST_PIN, type TlsServer } from "./helpers/tls-server.js";
 import { expectWithOptionsRefusesTransportOptions } from "./helpers/transport-options.js";
 import { openAIOver } from "./helpers/openai.js";
+import { SENT_FOR_CALLER_SECRET, sentFor } from "./helpers/cache-scope.js";
 import { lastFacts, verifiedReport } from "./helpers/report.js";
 
 const ROUTER_REPO = "tinfoilsh/confidential-model-router";
 const BODY = '{"model":"test","messages":[{"role":"user","content":"hi"}],"seed":9223372036854775807,"metadata":{"a":{"b":[1,2.50]}}}';
+/** `BODY` as a client sends it under the root secret `root`: the caller's bytes, then the two derived members. */
+const scopedBody = async (root: string): Promise<string> => {
+  const sent = await sentFor(root);
+  return `${BODY.slice(0, -1)},"user_cache_secret":"${sent.user_cache_secret}","cache_salt":"${sent.cache_salt}"}`;
+};
 
 let tls: TlsServer;
 let ehbp: EhbpServer;
@@ -207,17 +213,20 @@ describe("RouterHTTPClient over TLS", () => {
     expect(s.documentHosts).toHaveLength(verified);
   });
 
-  it("splices the cache secret into the body over the pinned connection, preserving the caller's bytes", async () => {
-    const res = await client.fetch(`${tls.origin}/v1/chat/completions`, { method: "POST", body: BODY, headers: { "x-raw": "1" } });
-    expect(await res.text()).toBe(`${BODY.slice(0, -1)},"user_cache_secret":"resolved-secret"}`);
+  it("splices the cache scope into the body over the pinned connection, preserving the caller's bytes", async () => {
+    const res = await client.fetch(`${tls.origin}/v1/chat/completions`, { method: "POST", body: BODY, headers: { "x-raw": "1", authorization: "Bearer k" } });
+    const sent = await res.text();
+    expect(sent).toBe(await scopedBody("resolved-secret"));
+    // The root secret stays in the client.
+    expect(sent).not.toContain("resolved-secret");
     const embeddings = await client.fetch(`${tls.origin}/v1/embeddings`, { method: "POST", body: BODY, headers: { "x-raw": "1" } });
     expect(await embeddings.text()).toBe(BODY);
     await expect(client.fetch("https://other.example/v1/chat/completions")).rejects.toThrow(/client is bound to enclave/);
   });
 
-  it("keeps the secret a request's body sets and forwards a non-JSON body untouched", async () => {
-    const own = '{"user_cache_secret":"per-user"}';
-    expect(await (await client.fetch(`${tls.origin}/v1/responses`, { method: "POST", body: own, headers: { "x-raw": "1" } })).text()).toBe(own);
+  it("scopes a request under the secret that its body sets, and forwards a non-JSON body untouched", async () => {
+    const own = '{"user_cache_secret":"caller-secret"}';
+    expect(JSON.parse(await (await client.fetch(`${tls.origin}/v1/responses`, { method: "POST", body: own, headers: { "x-raw": "1" } })).text())).toEqual(SENT_FOR_CALLER_SECRET);
     expect(await (await client.fetch(`${tls.origin}/v1/completions`, { method: "POST", body: "plain text", headers: { "x-raw": "1" } })).text()).toBe("plain text");
   });
 
@@ -228,7 +237,7 @@ describe("RouterHTTPClient over TLS", () => {
     const reply = await ai.chat.completions.create({ model: "test", messages: [{ role: "user", content: "hi" }] });
     expect(reply.choices[0]!.message.content).toBe("pinned");
     const last = tls.seen[tls.seen.length - 1]!;
-    expect(JSON.parse(new TextDecoder().decode(last.body)).user_cache_secret).toBe("option-secret");
+    expect(JSON.parse(new TextDecoder().decode(last.body))).toMatchObject(await sentFor("option-secret"));
     expect(last.headers.authorization).toBe("Bearer k");
     expect(() => new OpenAIClient(Symbol("x") as never)).toThrow(ConfigurationError);
     expect(() => new (RouterHTTPClient as any)(Symbol("x"))).toThrow(ConfigurationError);
@@ -302,15 +311,14 @@ describe("the router clients' default cache secret", () => {
     const options = { transport: { kind: "tls" } } as const;
     const first = await createRouterHTTPClient(options, seams([tls.host], { resolveSecret: undefined, verifier: verifier({ tls: TEST_PIN }) }));
     const second = await createRouterHTTPClient(options, seams([tls.host], { resolveSecret: undefined, verifier: verifier({ tls: TEST_PIN }) }));
-    const a = JSON.parse(await sent(first, BODY)).user_cache_secret as string;
-    expect(a).toMatch(/^[0-9a-f]{64}$/);
-    expect(JSON.parse(await sent(second, BODY)).user_cache_secret).toBe(a);
-    expect(await sent(second, BODY)).toBe(`${BODY.slice(0, -1)},"user_cache_secret":"${a}"}`);
+    const a = await sent(first, BODY);
+    expect(JSON.parse(a)).toMatchObject({ user_cache_secret: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), cache_salt: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(await sent(second, BODY)).toBe(a);
     // A body's own secret still wins, and the option still overrides the generated one.
-    const own = '{"user_cache_secret":"per-user"}';
-    expect(await sent(first, own)).toBe(own);
+    const own = '{"user_cache_secret":"caller-secret"}';
+    expect(JSON.parse(await sent(first, own))).toEqual(SENT_FOR_CALLER_SECRET);
     const pinned = await createRouterHTTPClient({ ...options, userCacheSecret: "option-secret" }, seams([tls.host], { resolveSecret: undefined, verifier: verifier({ tls: TEST_PIN }) }));
-    expect(JSON.parse(await sent(pinned, BODY)).user_cache_secret).toBe("option-secret");
+    expect(await sent(pinned, BODY)).toBe(await scopedBody("option-secret"));
     expect(readFileSync(join(home, ".tinfoil", "user_cache_secret"), "utf8")).toBe("from-file");
     expect(readdirSync(join(home, ".tinfoil"))).toEqual(["user_cache_secret"]);
     for (const c of [first, second, pinned]) await c.close();
@@ -327,7 +335,7 @@ describe("the router clients' default cache secret", () => {
       await expect(createRouterHTTPClient({ transport: { kind: "tls" } }, s)).rejects.toBe(failure);
       expect(s.routerCalls).toBe(0);
       const client = await createRouterHTTPClient({ transport: { kind: "tls" } }, seams([tls.host], { resolveSecret: undefined, verifier: verifier({ tls: TEST_PIN }) }));
-      expect(JSON.parse(await sent(client, BODY)).user_cache_secret).toMatch(/^[0-9a-f]{64}$/);
+      expect(JSON.parse(await sent(client, BODY)).user_cache_secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
       await client.close();
     } finally {
       random.mockRestore();
@@ -351,7 +359,7 @@ describe("RouterHTTPClient.close", () => {
 });
 
 describe("RouterHTTPClient over EHBP", () => {
-  it("reaches the discovered router through a proxy, sealing the body with the secret spliced in", async () => {
+  it("reaches the discovered router through a proxy, sealing the body with the cache scope spliced in", async () => {
     const s = seams(["router.example"]);
     const client = await createRouterHTTPClient(
       { transport: { kind: "ehbp", proxyURL: `${ehbp.origin}/` } },
@@ -359,7 +367,7 @@ describe("RouterHTTPClient over EHBP", () => {
     expect(client.enclave).toBe("router.example");
     expect(client.baseURL).toBe(`${ehbp.origin}/`);
     const res = await client.fetch(`${ehbp.origin}/v1/chat/completions`, { method: "POST", body: BODY, headers: { "x-raw": "1" } });
-    expect(await res.text()).toBe(`${BODY.slice(0, -1)},"user_cache_secret":"resolved-secret"}`);
+    expect(await res.text()).toBe(await scopedBody("resolved-secret"));
     const last = ehbp.seen[ehbp.seen.length - 1]!;
     expect(last.sealed).toBe(true);
     expect(last.headers["x-tinfoil-enclave-url"]).toBe("https://router.example");
@@ -399,7 +407,7 @@ describe("RouterHTTPClient over EHBP", () => {
     expect(network.seen).toHaveLength(0);
 
     const res = await client.fetch(`${ehbp.origin}/v1/chat/completions`, { method: "POST", body: BODY, headers: { "x-raw": "1", authorization: "Bearer k" } });
-    expect(await res.text()).toBe(`${BODY.slice(0, -1)},"user_cache_secret":"resolved-secret"}`);
+    expect(await res.text()).toBe(await scopedBody("resolved-secret"));
     expect(network.seen).toHaveLength(1);
     const sealed = network.seen[0]!;
     expect(sealed.url).toBe(`${ehbp.origin}/v1/chat/completions`);
@@ -433,7 +441,7 @@ describe("createClient", () => {
     expect(ai.httpClient).toBeInstanceOf(RouterHTTPClient);
     const reply = await ai.chat.completions.create({ model: "test", messages: [{ role: "user", content: "hi" }] });
     expect(reply.choices[0]!.message.content).toBe("pinned");
-    expect(JSON.parse(new TextDecoder().decode(tls.seen[tls.seen.length - 1]!.body)).user_cache_secret).toBe("resolved-secret");
+    expect(JSON.parse(new TextDecoder().decode(tls.seen[tls.seen.length - 1]!.body))).toMatchObject(await sentFor("resolved-secret"));
     expect(() => new (OpenAIClient as any)(Symbol("x"), {})).toThrow(ConfigurationError);
     expectWithOptionsRefusesTransportOptions(ai);
   });

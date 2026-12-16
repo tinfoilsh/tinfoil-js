@@ -447,7 +447,10 @@ export interface RouterOptions {
   readonly fetchRouterAttestation?: RouterAttestationFetcher;
   /**
    * The default prompt-cache scope. A non-empty `user_cache_secret` string
-   * in a request's JSON body overrides it. Undefined or empty selects a
+   * in a request's JSON body overrides it. The secret is never sent: a
+   * request's body carries two values that are derived from it and from
+   * nothing else, not from the credential either, so give one secret only
+   * to requests that may share a prompt cache. Undefined or empty selects a
    * random secret that is generated in memory once for the current runtime
    * (the process, or the page in a browser) and shared by every client in
    * it, so prompt-cache hits aren't shared across processes; pass a secret here to keep one that is stable across
