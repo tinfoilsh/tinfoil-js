@@ -3,8 +3,8 @@
  * connects and carries messages both ways with the handshake's headers and
  * subprotocol, a mismatch fails in the handshake with no connection reaching
  * the server and makes the client verify again, plaintext and other hosts
- * are refused before any I/O, and the `ws` settings a library needs pin its
- * own connection the same way.
+ * are refused before any I/O, the `ws` settings a library needs pin its
+ * own connection the same way, and the pin holds through a proxy tunnel.
  */
 import { getEventListeners } from "node:events";
 import { createServer, type Server } from "node:https";
@@ -27,6 +27,7 @@ import type { Fetch, PinnedWebSocket } from "../src/options.js";
 import { createRealtimeWebSocket } from "../src/realtime.js";
 import { createWebSocket, pinnedWebSocketOptions } from "../src/websocket.js";
 import { KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, UsageError, type Verifier } from "../../verifier/src/index.js";
+import { startConnectProxy, withProxyEnv, type ConnectProxy } from "./helpers/connect-proxy.js";
 import { TEST_CERT, TEST_KEY, TEST_PIN } from "./helpers/tls-server.js";
 import { openAIOver } from "./helpers/openai.js";
 import { verifiedReport } from "./helpers/report.js";
@@ -483,5 +484,58 @@ describe("createRealtimeWebSocket", () => {
     const foreign = new OpenAI({ apiKey: "k" });
     await expect(createRealtimeWebSocket(foreign as OpenAIClient<EnclaveHTTPClient>, { model: "m" })).rejects.toThrow(/not created by its factory/);
     expect(connections.length).toBe(before);
+  });
+});
+
+describe("pinned WebSockets through Node's environment proxy", () => {
+  let proxy: ConnectProxy;
+
+  beforeAll(async () => {
+    proxy = await startConnectProxy();
+  });
+
+  afterAll(async () => {
+    await proxy.close();
+  });
+
+  it("tunnels createWebSocket and a library's pinned ws client through the proxy", async () => {
+    const before = proxy.tunnels.length;
+    await withProxyEnv({ HTTPS_PROXY: proxy.url }, async () => {
+      const c = await client(() => TEST_PIN);
+      const socket = await createWebSocket(c, "/proxied");
+      await opened(socket);
+      const reply = nextMessage(socket);
+      socket.send("ping");
+      expect(await reply).toBe("echo:ping");
+      socket.close();
+      const library = new WsWebSocket(`wss://${host}/lib`, await pinnedWebSocketOptions(c)) as unknown as PinnedWebSocket;
+      await opened(library);
+      library.close();
+    });
+    expect(proxy.tunnels.slice(before)).toEqual([host, host]);
+  });
+
+  it("still fails the handshake through the proxy when the certificate carries another key, reaching the server with nothing", async () => {
+    const before = { connections: connections.length, tunnels: proxy.tunnels.length };
+    await withProxyEnv({ HTTPS_PROXY: proxy.url }, async () => {
+      const socket = await createWebSocket(await client(() => OTHER_PIN), "/never");
+      const err = await opened(socket).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AttestationError);
+      expect((err as Error).message).toMatch(/does not match the attested key/);
+    });
+    expect(proxy.tunnels.length).toBe(before.tunnels + 1);
+    expect(connections.length).toBe(before.connections);
+  });
+
+  it("connects directly when Node uses no proxy", async () => {
+    const before = proxy.tunnels.length;
+    await withProxyEnv(undefined, async () => {
+      const options = await pinnedWebSocketOptions(await client(() => TEST_PIN));
+      expect(options.agent).toBeUndefined();
+      const socket = new WsWebSocket(`wss://${host}/direct`, options) as unknown as PinnedWebSocket;
+      await opened(socket);
+      socket.close();
+    });
+    expect(proxy.tunnels.length).toBe(before);
   });
 });

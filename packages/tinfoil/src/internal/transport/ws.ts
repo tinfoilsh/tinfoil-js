@@ -1,6 +1,6 @@
 /**
  * WebSockets pinned to the attested TLS key. A WebSocket can't be sealed
- * the way an HTTP body can, so it is protected by connecting directly to the
+ * the way an HTTP body can, so it is protected by connecting to the
  * enclave over TLS with the peer's certificate checked against the attested
  * key in the handshake, exactly as the TLS transport mode checks it. Node
  * connects through the `ws` client; Bun through its own WebSocket, whose
@@ -57,11 +57,13 @@ export function checkPinnedWebSocketCapability(): void {
  */
 export async function pinnedWsClientOptions(key: string, tls: TLSOptions, onRejected?: OnRejected): Promise<WS.ClientOptions> {
   checkWsClientOptionsCapability();
-  const check = await reportingIdentityCheck(key, onRejected);
+  const [check, { default: https }] = await Promise.all([reportingIdentityCheck(key, onRejected), import("node:https")]);
+  const proxyEnv = https.globalAgent.options.proxyEnv;
   return {
     rejectUnauthorized: true,
     ca: tls.ca === undefined ? undefined : (Buffer.from(tls.ca) as WS.CertMeta),
-    agent: undefined,
+    // Tunnel through Node's env proxy (NODE_USE_ENV_PROXY) when it has one; the pin still runs against the enclave.
+    agent: proxyEnv === undefined ? undefined : new https.Agent({ proxyEnv }),
     createConnection: undefined,
     followRedirects: false,
     minVersion: PINNED_TLS_VERSION,
