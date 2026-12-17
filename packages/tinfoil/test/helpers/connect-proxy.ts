@@ -24,8 +24,9 @@ export async function startConnectProxy(): Promise<ConnectProxy> {
       upstream.pipe(client);
       client.pipe(upstream);
     });
-    upstream.on("error", () => client.destroy());
-    client.on("error", () => upstream.destroy());
+    // Either side closing, by error or by close(), ends the other.
+    upstream.on("error", () => {}).once("close", () => client.destroy());
+    client.on("error", () => {}).once("close", () => upstream.destroy());
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
