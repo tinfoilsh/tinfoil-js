@@ -9,9 +9,8 @@
  */
 import { createHash, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { createServer, globalAgent, type Server } from "node:https";
-import { connect, type AddressInfo, type Socket } from "node:net";
+import { createServer, type Server } from "node:https";
+import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AttestationError, ConfigurationError, NetworkError } from "../src/errors.js";
 import { Enclave } from "../src/internal/enclave.js";
@@ -19,6 +18,7 @@ import { withReplay } from "../src/internal/transport/replay.js";
 import { tlsMode } from "../src/internal/transport/tls.js";
 import { isKeyRejection, KeyedTransport, KeyRejectionError, PeerLacksKeyError, shapeOf, type BoundFetch } from "../src/internal/transport/transport.js";
 import { KEY_SPKI_FP_SHA256_V1_FORMAT, type VerifiedFacts, type Verifier } from "../../verifier/src/index.js";
+import { startConnectProxy, withProxyEnv, type ConnectProxy } from "./helpers/connect-proxy.js";
 import { lastFacts, verifiedReport } from "./helpers/report.js";
 
 const cert = readFileSync(new URL("./fixtures/ws-test-cert.pem", import.meta.url));
@@ -349,71 +349,41 @@ describe("tlsMode", () => {
 
 describe("tlsMode through Node's environment proxy", () => {
   const mode = tlsMode({ ca: cert });
-  /** The `host:port` of each tunnel the proxy opened. */
-  const tunnels: string[] = [];
-  let proxy: HttpServer;
-  let proxyURL: string;
-  const agentOptions = globalAgent.options as { proxyEnv?: NodeJS.ProcessEnv };
-
-  /** Runs `body` with the global agent's proxy settings as Node sets them from NODE_USE_ENV_PROXY. */
-  async function withProxyEnv(env: NodeJS.ProcessEnv | undefined, body: () => Promise<void>): Promise<void> {
-    const saved = agentOptions.proxyEnv;
-    agentOptions.proxyEnv = env;
-    try {
-      await body();
-    } finally {
-      agentOptions.proxyEnv = saved;
-    }
-  }
+  let proxy: ConnectProxy;
 
   beforeAll(async () => {
-    proxy = createHttpServer((_req, res) => res.writeHead(405).end());
-    proxy.on("connect", (req, client: Socket, head: Buffer) => {
-      tunnels.push(req.url ?? "");
-      const [host, port] = (req.url ?? "").split(":");
-      const upstream = connect(Number(port), host === "localhost" ? "127.0.0.1" : host, () => {
-        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        upstream.write(head);
-        upstream.pipe(client);
-        client.pipe(upstream);
-      });
-      upstream.on("error", () => client.destroy());
-      client.on("error", () => upstream.destroy());
-    });
-    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-    proxyURL = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    proxy = await startConnectProxy();
   });
 
   afterAll(async () => {
-    proxy.closeAllConnections();
-    await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    await proxy.close();
   });
 
   it("tunnels a pinned connection through the proxy, and pools it", async () => {
-    const before = tunnels.length;
-    await withProxyEnv({ HTTPS_PROXY: proxyURL }, async () => {
+    const before = proxy.tunnels.length;
+    await withProxyEnv({ HTTPS_PROXY: proxy.url }, async () => {
       const bound = await mode.bind(verification(PIN));
       expect(await (await bound.fetch(`${origin}/plain`)).text()).toBe("hello");
       expect(await (await bound.fetch(`${origin}/plain`)).text()).toBe("hello");
       bound.close?.();
     });
-    expect(tunnels.slice(before)).toEqual([new URL(origin).host]);
+    expect(proxy.tunnels.slice(before)).toEqual([new URL(origin).host]);
   });
 
   it("still fails the handshake through the proxy when the certificate carries another key, before the request is sent", async () => {
-    const before = { seen: seen.length, tunnels: tunnels.length };
-    await withProxyEnv({ HTTPS_PROXY: proxyURL }, async () => {
+    const before = { seen: seen.length, tunnels: proxy.tunnels.length };
+    await withProxyEnv({ HTTPS_PROXY: proxy.url }, async () => {
       const bound = await mode.bind(verification(OTHER));
       expect(await bound.fetch(`${origin}/never`).catch((e: unknown) => e)).toBeInstanceOf(PeerLacksKeyError);
       bound.close?.();
     });
-    expect(tunnels.length).toBe(before.tunnels + 1);
+    expect(proxy.tunnels.length).toBe(before.tunnels + 1);
     expect(seen.length).toBe(before.seen);
   });
 
   it("connects directly to a host the proxy settings exclude, and when Node uses no proxy", async () => {
-    const before = tunnels.length;
-    await withProxyEnv({ HTTPS_PROXY: proxyURL, NO_PROXY: "localhost" }, async () => {
+    const before = proxy.tunnels.length;
+    await withProxyEnv({ HTTPS_PROXY: proxy.url, NO_PROXY: "localhost" }, async () => {
       const bound = await mode.bind(verification(PIN));
       expect(await (await bound.fetch(`${origin}/plain`)).text()).toBe("hello");
       bound.close?.();
@@ -423,7 +393,7 @@ describe("tlsMode through Node's environment proxy", () => {
       expect(await (await bound.fetch(`${origin}/plain`)).text()).toBe("hello");
       bound.close?.();
     });
-    expect(tunnels.length).toBe(before);
+    expect(proxy.tunnels.length).toBe(before);
   });
 });
 
