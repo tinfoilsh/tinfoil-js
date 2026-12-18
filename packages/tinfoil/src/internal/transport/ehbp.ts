@@ -111,9 +111,25 @@ function sealingKey(v: VerifiedFacts): { id: string; key: string; format: string
   return { id: CRYPTO_MATERIAL_ID_HPKE, key, format: v.hpkePublicKeyFormat };
 }
 
+/** The fetch that sends a mode's requests: the caller's, or the runtime's. */
+function sendOf(options: EHBPOptions): Fetch {
+  return options.fetch ?? ((input, init) => fetch(input, init));
+}
+
+/**
+ * Sends a request as it is with `options.fetch`, sealing nothing, so
+ * nothing ties it or its response to an attested key. A redirect is handled
+ * as for a request without a body under {@link ehbpMode}: handed back or,
+ * in a browser, failed, and never followed.
+ */
+export function unsealedFetch(options: EHBPOptions, input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const request = new Request(input, init);
+  return deliver(sendOf(options), request, request);
+}
+
 /** A mode that seals bodies to the HPKE key the current verification attests and sends them with `options.fetch`. */
 export function ehbpMode(options: EHBPOptions = {}): Mode {
-  const send: Fetch = options.fetch ?? ((input, init) => fetch(input, init));
+  const send: Fetch = sendOf(options);
   return {
     name: "ehbp",
     validateRequest: checkEHBP,

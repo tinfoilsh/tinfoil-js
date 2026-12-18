@@ -240,7 +240,7 @@ export type OnVerificationAttempt = (host: string, attempt: VerificationAttempt)
 export interface CallOptions {
   /**
    * Stops the call waiting and rejects it with the signal's reason. A
-   * verification or catalog fetch other callers share keeps running.
+   * verification that other callers share keeps running.
    */
   readonly signal?: AbortSignal;
 }
@@ -447,7 +447,10 @@ export interface RouterOptions {
   readonly fetchRouterAttestation?: RouterAttestationFetcher;
   /**
    * The default prompt-cache scope. A non-empty `user_cache_secret` string
-   * in a request's JSON body overrides it. Undefined or empty selects a
+   * in a request's JSON body overrides it. The secret is never sent: a
+   * request's body carries two values that are derived from it and from
+   * nothing else, not from the credential either, so give one secret only
+   * to requests that may share a prompt cache. Undefined or empty selects a
    * random secret that is generated in memory once for the current runtime
    * (the process, or the page in a browser) and shared by every client in
    * it, so prompt-cache hits aren't shared across processes; pass a secret here to keep one that is stable across
@@ -519,13 +522,13 @@ export type Catalog = ReadonlyMap<string, CatalogEntry>;
  * @experimental The gateway route is new; this API may change without a major version.
  */
 export interface ReplicaVerification {
-  /** The replica's host. */
+  /** The replica's host in a catalog, or the label that a gateway that picks replicas names it by. */
   readonly host: string;
   /** The model names that requests through the replica named, sorted; they are not attested identities. */
   readonly models: readonly string[];
   /** The repository or project that the replica is verified against. */
   readonly reference: string;
-  /** The model that the replica serves: a pinned one, or one served from its catalog project. */
+  /** The model that the replica serves: a pinned one, or one served from the project that the gateway, or the catalog, names for it. */
   readonly pinnedModel: string;
   /**
    * The report of the replica's verification that requests are bound to now:
@@ -552,9 +555,10 @@ export interface GatewayOptions {
   /**
    * Pins models to config registry projects, or, deprecated, to
    * repositories. A model without a pin is served only from
-   * the `tinfoil-inference` config registry project that the catalog names
-   * for it, which its replicas are verified against; a request for any
-   * other model is a {@link ConfigurationError} that contacts no replica.
+   * the `tinfoil-inference` config registry project that the gateway, or
+   * the `catalog`, names for it, which its replicas are verified against; a
+   * request for any other model is a {@link ConfigurationError}, before
+   * anything is verified or sealed.
    */
   readonly modelPins?: ReadonlyMap<string, ModelPin>;
   /** The policy for models without a pin and for pins that set none; undefined selects the defaults. It is checked even when every pin sets its own. */
@@ -569,7 +573,7 @@ export interface GatewayOptions {
    * The gateway's URL: its origin, or the URL that it is mounted under;
    * undefined selects Tinfoil's gateway, `https://inference-gateway.tinfoil.sh/`.
    * Its path, if any, is where the gateway is mounted, not the API path, as
-   * for an EHBP `proxyURL`: the catalog, the attestation relay and an
+   * for an EHBP `proxyURL`: the attestation fetches and an
    * `OpenAIClient`'s API path, `/v1/` by default, all join under it, whether
    * or not it ends with `/`, so that `https://gateway.example/tinfoil` sends
    * chat completions to `https://gateway.example/tinfoil/v1/chat/completions`.
@@ -578,19 +582,20 @@ export interface GatewayOptions {
    */
   readonly url?: string;
   /**
-   * Read on every request and must return an immutable catalog. Undefined
-   * fetches the gateway's catalog when the client is created and refreshes
-   * it every 10 seconds while the client is used; a failed refresh keeps the
-   * last catalog fetched.
+   * When set, read on every request, and must return an immutable catalog:
+   * a request that the client remembers no replica for takes one of the
+   * hosts that the catalog lists for its model, the first that verifies in
+   * a random order. With undefined the gateway picks. The client asks it for
+   * a replica, which comes with its attestation, when it remembers none for
+   * a request's model and cache hints, and verifies the replica before it
+   * seals anything to it.
    */
   readonly catalog?: () => Catalog;
   /**
    * As {@link EHBP.fetch}: the network implementation that sends the
    * client's sealed requests to the gateway, which always uses EHBP. The
-   * catalog and attestation documents are still fetched with the runtime's
-   * fetch.
+   * attestation documents are still fetched with the runtime's fetch, a
+   * replica's first one together with the gateway's choice of it.
    */
   readonly fetch?: Fetch;
-  /** Aborts the catalog fetch the factory performs before it returns. */
-  readonly signal?: AbortSignal;
 }

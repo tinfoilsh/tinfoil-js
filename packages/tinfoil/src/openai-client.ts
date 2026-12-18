@@ -209,9 +209,10 @@ function inherit(client: OpenAI, options: Partial<OpenAIClientOptions>): OpenAIC
 
 /**
  * An OpenAI client whose requests go through an {@link AttestedHTTPClient}.
- * Its constructor does no network I/O: the HTTP client was verified, or
- * fetched the gateway's catalog, when it was created, and verifies again by
- * itself. `H` is the type of the HTTP client, so `httpClient` keeps it.
+ * Its constructor does no network I/O: an enclave or router client was
+ * verified when it was created, a gateway client verifies a model's replica
+ * on the model's first request, and each verifies again by itself. `H` is
+ * the type of the HTTP client, so `httpClient` keeps it.
  *
  * The base URL is `options.apiPath` (`/v1/` by default) joined under the
  * HTTP client's EHBP proxy, with or without a trailing slash, under the

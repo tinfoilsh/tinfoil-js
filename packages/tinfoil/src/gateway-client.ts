@@ -2,7 +2,10 @@
  * An HTTP client for Tinfoil inference through the gateway. Each request is
  * sealed to a verified replica of the model it names, as with the `"ehbp"`
  * transport: the gateway sees the method, URL and headers, and protocol
- * upgrades are refused.
+ * upgrades are refused. A request for the model list, a `GET` without a
+ * body whose path ends with `/models`, is the exception: it names no model,
+ * so it is sent to the gateway as it is and the gateway answers it. That
+ * list is not attested, and the client doesn't rely on it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -28,9 +31,8 @@ import type { CallOptions, Catalog, Fetch, GatewayOptions, ReplicaVerification }
  */
 export const DEFAULT_GATEWAY_URL = "https://inference-gateway.tinfoil.sh/";
 
-/** @internal Seams for tests: the enclave client's, the catalog fetch, and the secret resolution. */
+/** @internal Seams for tests: the enclave client's, and the secret resolution. */
 export interface GatewayClientSeams extends Omit<EnclaveClientSeams, "tls"> {
-  readonly catalogFetch?: Fetch;
   readonly resolveSecret?: (explicit: string | undefined) => string;
 }
 
@@ -68,17 +70,13 @@ export async function createGatewayHTTPClient(options: GatewayOptions, seams: Ga
     verificationCheck: options.verificationCheck,
     onVerificationAttempt: options.onVerificationAttempt,
     secret,
-    catalogFetch: seams.catalogFetch,
     documentFetch: seams.documentFetch,
     clock: seams.clock,
     nonce: seams.nonce,
     sleep: seams.sleep,
     ehbp: ehbpOptionsFor(options.fetch, seams),
   });
-  const client = construct(transport, baseURL, withOriginRestriction(transport.fetch, "", baseURL));
-  // An unreachable gateway fails here rather than on the first request.
-  await client.models({ signal: options.signal });
-  return client;
+  return construct(transport, baseURL, withOriginRestriction(transport.fetch, "", baseURL));
 }
 
 /**
@@ -91,7 +89,15 @@ export async function createGatewayHTTPClient(options: GatewayOptions, seams: Ga
  * @experimental The gateway route is new; this API may change without a major version.
  */
 export class GatewayHTTPClient {
-  /** As {@link EnclaveHTTPClient.fetch}. */
+  /**
+   * As {@link EnclaveHTTPClient.fetch}. When the gateway answers the request
+   * for a replica with an error status, such as 404 for a model that it
+   * doesn't serve, that answer is returned as the request's response:
+   * nothing is verified or sealed, and nothing authenticates the answer.
+   * After a replica has failed verification for the request, such an
+   * answer to the request for another replica doesn't replace that
+   * failure: the request fails with the verification error.
+   */
   readonly fetch: Fetch;
   /**
    * The gateway's URL, the `url` option or Tinfoil's gateway by default:
@@ -119,31 +125,28 @@ export class GatewayHTTPClient {
   }
 
   /**
-   * Checks the options before any network I/O, then fetches the catalog
-   * before returning. The client serves the models that `modelPins` names,
-   * and a model without a pin only from the `tinfoil-inference` config
-   * registry project that the catalog names for it. A model's replicas are
-   * verified on its first request, so `modelPins` may name models that the
-   * catalog doesn't list. Without a
+   * Checks the options and does no network I/O: a model's replica is
+   * selected and verified on the model's first request, so an unreachable
+   * gateway fails there, and `modelPins` may name models that the gateway
+   * doesn't serve. The client serves the models that `modelPins` names, and
+   * a model without a pin only from the `tinfoil-inference` config registry
+   * project that the gateway, or the `catalog` option, names for it. Without a
    * non-empty `userCacheSecret`, the client uses the secret that is generated
    * once for the current runtime; when it can't be generated, because
    * `crypto.getRandomValues` throws, the promise rejects with that error
-   * unchanged, before any network I/O.
+   * unchanged.
    */
   static create(options?: GatewayOptions): Promise<GatewayHTTPClient> {
     return createGatewayHTTPClient(options ?? {}, {});
   }
 
   /**
-   * The catalog's models that the client's policy serves, sorted, without
-   * verifying replicas. A failed catalog refresh doesn't fail it; only the
-   * first fetch can.
+   * The report of a verification valid now of a replica serving `model`,
+   * verifying replicas only if needed. Without a `catalog`, the replica is
+   * the one that the client remembers for the model alone: the gateway is
+   * asked for it, without a credential, since no request carries one here,
+   * when the client remembers none.
    */
-  models(options?: CallOptions): Promise<string[]> {
-    return this.#transport.models(options?.signal);
-  }
-
-  /** The report of a verification valid now of a replica serving `model`, verifying replicas only if needed. */
   ensureVerified(model: string, options?: CallOptions): Promise<VerificationReport> {
     return this.#transport.ensureVerified(model, options?.signal);
   }
@@ -158,7 +161,8 @@ export class GatewayHTTPClient {
    * follows the rule that {@link EnclaveHTTPClient.reverify} describes, for
    * its replica: an {@link AttestationError} discards the replica's cached
    * verification, so that `reverify` moves on to the next replica, as
-   * `ensureVerified` then does, and a failure of any other category keeps it
+   * `ensureVerified` then does (without a `catalog`, one that the gateway is
+   * asked for), and a failure of any other category keeps it
    * while it is still valid. When no replica passes or keeps a valid
    * verification, it rejects with the last failure. A model that the client
    * doesn't serve is a {@link ConfigurationError}, and nothing is verified.
@@ -168,8 +172,11 @@ export class GatewayHTTPClient {
   }
 
   /**
-   * One entry for each replica that the client has tried to verify, failed
-   * replicas included, without network I/O, sorted by host. An entry's
+   * One entry for each replica that the client has tried to verify and
+   * still keeps, failed replicas included, without network I/O, sorted by
+   * host. The client keeps at most 256 replicas, and gives up the one that
+   * it used least recently, which it verifies again when a later request
+   * needs it. An entry's
    * `current` follows the rule of {@link EnclaveHTTPClient.currentVerification}
    * for its replica: the report of the replica's verification while it is
    * fresh and has not been discarded, and undefined otherwise. Its
@@ -184,8 +191,8 @@ export class GatewayHTTPClient {
   }
 
   /**
-   * Refuses further use: `fetch`, `models`, `ensureVerified` and `reverify`
-   * reject with a {@link ConfigurationError} afterwards, and no replica is
+   * Refuses further use: `fetch`, `ensureVerified` and `reverify` reject
+   * with a {@link ConfigurationError} afterwards, and no replica is
    * verified again; `replicas` still reports the replicas' last attempts,
    * with no current verification.
    * Requests are sealed and sent through the runtime's fetch, or the `fetch`

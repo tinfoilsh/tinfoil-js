@@ -93,7 +93,7 @@ const ROUTER_CLIENT_MEMBERS: Members<surface.RouterHTTPClient> = {
   close: "method",
 };
 const ENCLAVE_CLIENT_MEMBERS: Members<surface.EnclaveHTTPClient> = { ...ROUTER_CLIENT_MEMBERS, trust: "getter" };
-const GATEWAY_CLIENT_MEMBERS: Members<surface.GatewayHTTPClient> = { fetch: "property", baseURL: "property", replicas: "method", models: "method", ensureVerified: "method", reverify: "method", close: "method" };
+const GATEWAY_CLIENT_MEMBERS: Members<surface.GatewayHTTPClient> = { fetch: "property", baseURL: "property", replicas: "method", ensureVerified: "method", reverify: "method", close: "method" };
 const UNVERIFIED_CLIENT_MEMBERS: Members<unsafeEntry.UnverifiedClient> = { fetch: "property", baseURL: "property", keyOrigin: "property" };
 /** What the OpenAI subclass adds to the OpenAI client. */
 const OPENAI_CLIENT_MEMBERS = { httpClient: "property", withOptions: "method" } as const satisfies Pick<Members<openaiEntry.OpenAIClient>, "httpClient" | "withOptions">;
@@ -423,7 +423,7 @@ describe("public surface", () => {
 
   it("checks gateway client options before any network I/O", async () => {
     const fetches = countingFetch();
-    const seams = { catalogFetch: fetches.fetch, documentFetch: fetches.fetch };
+    const seams = { documentFetch: fetches.fetch };
     await expect(createGatewayHTTPClient({ modelPins: new Map([["m", { repo: "tinfoilsh/m" }]]), url: "http://gateway.example/v1/" }, seams)).rejects.toBeInstanceOf(surface.ConfigurationError);
     await expect(createGatewayHTTPClient({ modelPins: new Map([["m", { repo: "other/m" }]]) }, seams)).rejects.toBeInstanceOf(surface.ConfigurationError);
     expect(fetches.calls).toBe(0);

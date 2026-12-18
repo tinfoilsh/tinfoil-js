@@ -90,7 +90,7 @@ export function modeFor(transport: ResolvedTransport, seams: EnclaveClientSeams)
  * @internal The fetch chain the enclave and router clients send through,
  * from the inside out: the proxy header, one replay after a key rejection,
  * the cache secret, and origin pinning. The cache secret sits above the
- * transport, so the field it adds is sealed with the rest of the body or
+ * transport, so the fields it sets are sealed with the rest of the body or
  * sent over the pinned connection.
  */
 export function attestedFetch(transport: KeyedTransport, host: string, proxyURL: string, cacheSecret: string = ""): Fetch {

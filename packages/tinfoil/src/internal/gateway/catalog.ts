@@ -2,8 +2,7 @@
  * The gateway's catalog: which models it serves, from which repository or
  * project, on which replica hosts. It is untrusted; replicas are verified
  * when used.
- * A client fetches it on first use and refreshes it on use every ten
- * seconds, which is how often the gateway reloads its own configuration.
+ * A client uses one only when its caller supplies it.
  *
  * @experimental The gateway route is new; this API may change without a major version.
  */
@@ -14,7 +13,6 @@ import { getFollowingRedirects, isAuthority, readBounded } from "../fetch.js";
 
 export const CATALOG_PATH = "catalog";
 export const CATALOG_FETCH_TIMEOUT_MS = 10_000;
-export const CATALOG_REFRESH_INTERVAL_MS = 10_000;
 export const MAX_CATALOG_BYTES = 2 << 20;
 export const TRUSTED_REPO_OWNER = "tinfoilsh/";
 /** The config registry namespace of Tinfoil's model enclaves, which the client trusts without a pin. */
@@ -126,70 +124,4 @@ function bareUnder(ref: string, owner: string): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * A catalog fetched on first use and refreshed on use once the interval has
- * passed. Concurrent callers share one fetch. Until a fetch succeeds,
- * callers wait for it and a failure is retried on the next use. After that,
- * callers never wait: the stale catalog is returned while a refresh runs,
- * and a failed refresh keeps it for another interval.
- *
- * @experimental The gateway route is new; this API may change without a major version.
- */
-export class CatalogCache {
-  readonly #fetch: (signal?: AbortSignal) => Promise<Catalog>;
-  readonly #clock: () => Date;
-  #catalog: Catalog | undefined;
-  #loading: Promise<Catalog> | undefined;
-  /** When the next refresh may start. */
-  #refreshAt = 0;
-
-  constructor(fetchCatalog: (signal?: AbortSignal) => Promise<Catalog>, clock: () => Date = () => new Date()) {
-    this.#fetch = fetchCatalog;
-    this.#clock = clock;
-  }
-
-  get(signal?: AbortSignal): Promise<Catalog> {
-    // A caller that has already given up starts nothing.
-    if (signal?.aborted) return Promise.reject(signal.reason as Error);
-    if (this.#catalog !== undefined) {
-      if (this.#clock().getTime() >= this.#refreshAt) {
-        // Moving the next refresh ahead now, not when the fetch finishes,
-        // keeps later callers from starting another while this one runs.
-        this.#refreshAt = this.#clock().getTime() + CATALOG_REFRESH_INTERVAL_MS;
-        this.#load().catch(() => {});
-      }
-      return Promise.resolve(this.#catalog);
-    }
-    return raceWithSignal(this.#load(), signal);
-  }
-
-  #load(): Promise<Catalog> {
-    if (this.#loading === undefined) {
-      // One fetch serves every waiter, so no single caller's signal applies;
-      // the fetch has its own timeout.
-      this.#loading = this.#fetch()
-        .then((catalog) => {
-          this.#catalog = catalog;
-          return catalog;
-        })
-        .finally(() => {
-          this.#loading = undefined;
-          if (this.#catalog !== undefined) this.#refreshAt = this.#clock().getTime() + CATALOG_REFRESH_INTERVAL_MS;
-        });
-    }
-    return this.#loading;
-  }
-}
-
-/** `promise`, or `signal`'s reason as soon as it aborts, leaving the shared work running. */
-function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (signal === undefined) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason as Error);
-  return new Promise<T>((resolve, reject) => {
-    const abort = (): void => reject(signal.reason as Error);
-    signal.addEventListener("abort", abort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
 }
